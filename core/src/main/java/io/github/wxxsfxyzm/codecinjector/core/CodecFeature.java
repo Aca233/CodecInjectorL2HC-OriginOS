@@ -37,4 +37,12 @@ public interface CodecFeature {
     /** The Bluetooth process, once its application context exists and the native module is loaded. */
     default void onBluetooth(BluetoothHost host) {
     }
+
+    /**
+     * Last-chance veto for the debug SELECT_CODEC broadcast. A feature can reject a
+     * selection that would trigger an unnecessary in-place codec reconfig.
+     */
+    default boolean vetoDebugCodecSelect(BluetoothHost host, int index) {
+        return false;
+    }
 }

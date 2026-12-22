@@ -5,6 +5,7 @@
 //
 
 #include "l2hc_interface.h"
+#include "hvs_stage.h"
 
 #include <string.h>
 #include <time.h>
@@ -246,6 +247,7 @@ void abr_evaluate(uint64_t now) {
 }
 
 void cleanup() {
+    hvs::end_stream();
     vendor_close();
     read_pcm = nullptr;
     enqueue = nullptr;
@@ -306,6 +308,7 @@ void init(const port::PeerParams* peer, void* codec, Read read, Enqueue write) {
     ladder_index = 0;
     __atomic_store_n(&active_bitrate, bitrate, __ATOMIC_RELAXED);
     reset();
+    hvs::begin_stream(sample_rate);
     info("l2hc_encoder_init", static_cast<int>(sample_rate), static_cast<int>(frame_samples));
     // 协商结果单独打一行，便于核对「宣告的」与「实跑的」是否一致。
     info("l2hc_encoder_bitrate", static_cast<int>(bitrate),
@@ -361,8 +364,14 @@ void send_frames(uint64_t /*timestamp_us*/) {
             if (pcm_fill < block_bytes) break;  // 真的短读：保留部分数据，不推进时钟
         }
 
+        alignas(8) uint8_t spatial_pcm[kMaxPcmBytes];
+        const uint8_t* encode_pcm = pcm;
+        if (hvs::process_24bit(pcm, spatial_pcm,
+                               block_bytes / (kChannels * kBytesPerSample), sample_rate)) {
+            encode_pcm = spatial_pcm;
+        }
         alignas(8) uint8_t out[kMaxFrameBytes];
-        const int size = vendor_encode(pcm, block_bytes, out, sizeof(out));
+        const int size = vendor_encode(encode_pcm, block_bytes, out, sizeof(out));
         pcm_fill = 0;
         if (size <= 0) {
             faulted = true;

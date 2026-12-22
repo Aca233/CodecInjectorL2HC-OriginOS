@@ -121,7 +121,7 @@ public final class PortRuntime {
         });
     }
 
-    private static void registerDebugControls(BluetoothHost host) {
+    private void registerDebugControls(BluetoothHost host) {
         IntentFilter filter = new IntentFilter();
         filter.addAction(SELECT_CODEC);
         filter.addAction(SPATIAL_ON);
@@ -134,8 +134,12 @@ public final class PortRuntime {
                     NativeBridge.setSpatial(SPATIAL_ON.equals(action));
                     return;
                 }
+                int index = intent.getIntExtra("index", -1);
+                for (CodecFeature feature : features) {
+                    if (feature.vetoDebugCodecSelect(host, index)) return;
+                }
                 try {
-                    host.selectCodec(intent.getIntExtra("index", -1));
+                    host.selectCodec(index);
                 } catch (Exception error) {
                     Log.e(TAG, "stage=codec_select error=" + error.getClass().getSimpleName());
                 }

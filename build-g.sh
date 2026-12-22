@@ -16,7 +16,7 @@ set -euo pipefail
 ROOT_POSIX="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cygpath -m "$ROOT_POSIX")"          # Java 认 G:/xxx，不认 /g/xxx
 TOOLS="G:/L2HC/work/tools"
-JAVA_HOME_DIR="$TOOLS/jdk21/jdk-21.0.13.1+2"
+JAVA_HOME_DIR="$TOOLS/jdk-25.0.5.1+2"  # 副本：gradle-daemon-jvm.properties 要求 JDK 25
 GRADLE_BIN="$TOOLS/gradle-9.9.2-extract/gradle-9.9.2/bin/gradle"
 GRADLE_USER_HOME_DIR="$ROOT/.gradle-home"
 CACHE_DIR="$ROOT/.cache"

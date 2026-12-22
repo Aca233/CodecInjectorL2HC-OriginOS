@@ -1,6 +1,8 @@
 // 作者：LostMyMind
 #include <jni.h>
+#include <stdio.h>
 
+#include "hvs_stage.h"
 #include "l2c_echo_hook.h"
 #include "l2hc_codec_state.h"
 #include "l2hc_interface.h"
@@ -78,4 +80,37 @@ extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeMsSinceLastFrame(JNIEnv*, jclass) {
     const uint32_t ms = l2hc::ms_since_last_frame();
     return static_cast<jint>(ms > 0x7fffffffu ? 0x7fffffff : ms);
+}
+
+// ---- 高清空间音频 HVS 1.5 调试/控制接口（极昼D） ----
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsEnabled(JNIEnv*, jclass,
+                                                                           jboolean enabled) {
+    l2hc::hvs::set_enabled(enabled == JNI_TRUE);
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsMode(JNIEnv*, jclass,
+                                                                        jint mode) {
+    l2hc::hvs::set_mode(mode);
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsRoom(JNIEnv*, jclass,
+                                                                        jint room) {
+    l2hc::hvs::set_room(room);
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsQuaternion(
+        JNIEnv*, jclass, jfloat w, jfloat x, jfloat y, jfloat z) {
+    l2hc::hvs::set_quaternion(w, x, y, z);
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jstring JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsStatus(JNIEnv* env, jclass) {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "enabled=%d mode=%d room=%d",
+             l2hc::hvs::enabled() ? 1 : 0, l2hc::hvs::mode(), l2hc::hvs::room());
+    return env->NewStringUTF(buf);
 }
