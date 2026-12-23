@@ -160,6 +160,10 @@ public final class L2hcMbbSpatial {
     public void updateHvsState(boolean enabled, int mode) {
         this.hvsEnabled = enabled;
         this.hvsMode = mode;
+        if (!enabled && hvsStreamActive) {
+            // 关闭 HVS 时立即结束虚拟流并停表；否则后续 200ms 轮询会因流仍标记 active 而常驻。
+            onHvsStreamState(false);
+        }
         if (enabled) startPlaybackActivityWatch();
         syncTracking(null);
     }
@@ -215,7 +219,7 @@ public final class L2hcMbbSpatial {
                 try {
                     int ms = L2hcNative.nativeMsSinceLastFrame();
                     long now = SystemClock.elapsedRealtime();
-                    if (ms >= 0 && ms < HVS_PLAYBACK_IDLE_MS) {
+                    if (hvsEnabled && ms >= 0 && ms < HVS_PLAYBACK_IDLE_MS) {
                         if (!hvsStreamActive) {
                             log("event=hvs_playback_watch active=1 ms_since_frame=" + ms);
                             onHvsStreamState(true);
