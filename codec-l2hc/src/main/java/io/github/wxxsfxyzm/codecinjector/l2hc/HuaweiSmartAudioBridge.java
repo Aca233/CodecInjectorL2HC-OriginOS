@@ -136,6 +136,12 @@ public final class HuaweiSmartAudioBridge {
     private static volatile long hvsLastStreamAttemptAt;
     // 最近一次通知蓝牙进程的 Hiecho 场景；-1 表示 SPP 断开后需要重新同步。
     private static volatile int hiechoScene = -1;
+    // 官方 HwAdapterServiceEx 的 Hiecho AudioMgmt 场景值：空间音频开启时普通应用=17，
+    // 游戏应用=21；关闭后恢复默认 0（音乐 16 由官方音乐播放回调按需发送）。
+    private static final int HIECHO_SCENE_OFF = 0;
+    private static final int HIECHO_SCENE_MUSIC = 16;
+    private static final int HIECHO_SCENE_GAME = 17;
+    private static final int HIECHO_SCENE_SPATIAL_GAME = 21;
 
     // 对齐官方 EarSensorManager：2B58 Follow 发出后等 2B58 响应 ACK，3.2s 未确认重试，
     // 最多重试 3 次；只有 ACK result==0 才置 imuMode=1（极昼D）。
@@ -146,10 +152,13 @@ public final class HuaweiSmartAudioBridge {
     private static volatile int imuRetryCount;
     private static volatile long imuRetryGen;
 
-    // 对齐官方 HwAdapterServiceEx.setLowLatencyMode：2B58 Follow 成功后，Hiecho
-    // AudioMgmt 场景切到 17（GAME）以启用耳机侧低延迟空间渲染；退出时恢复 0（极昼D）。
+    // 对齐官方 HwAdapterServiceEx.setLowLatencyMode：HVS 开启后 Hiecho AudioMgmt
+    // 场景切到 17（GAME/空间低延迟）；退出 HVS 时恢复 0（极昼D）。
     private static void notifyHiechoScene(int scene, String reason) {
-        int normalized = scene == 17 ? 17 : 0;
+        // 对齐官方 sendAudioScene：空间场景下 17=空间低延迟（音乐/普通前台），
+        // 21=空间游戏；非空间场景默认 0。仅接受协议里定义的四档，避免误传。
+        int normalized = (scene == HIECHO_SCENE_MUSIC || scene == HIECHO_SCENE_GAME
+                || scene == HIECHO_SCENE_SPATIAL_GAME) ? scene : HIECHO_SCENE_OFF;
         if (hiechoScene == normalized) return;
         hiechoScene = normalized;
         send(new Intent(ACTION_HIECHO_SCENE).putExtra(EXTRA_HIECHO_SCENE, normalized));
@@ -1140,7 +1149,8 @@ public final class HuaweiSmartAudioBridge {
         if (sppReady && manager != null && sendMethod != null) {
             ok = invokeSppSend(manager, sendMethod, L2hcMbbProtocol.imuReport(false));
         }
-        if (ok) notifyHiechoScene(0, reason);
+        // 官方 setLowLatencyMode(false) 只在 HVS 状态关闭时调用；单耳/未佩戴触发的
+        // 物理 2B58 00 不改变 AudioMgmt 场景，因此这里不能顺手清 scene（否则会误关低延迟）。
         log("stage=smart_audio_spp event=imu_stream_cmd on=0 ok=" + ok
                 + " reason=" + reason + " imu_mode=" + hvsImuMode);
     }
@@ -1246,6 +1256,9 @@ public final class HuaweiSmartAudioBridge {
                 final long onEpoch = sppConnectionEpoch;
                 ok = ok0 && ok1;
                 if (ok) {
+                    // 对齐官方 HwAdapterServiceEx.setLowLatencyMode：HVS 开启（包括固定模式）
+                    // 后即发空间低延迟场景；Follow 模式不等待 2B58 ACK 才发 scene。
+                    notifyHiechoScene(HIECHO_SCENE_GAME, reason + "_a7");
                     log("stage=smart_audio_spp event=spatial_handshake mode=1 epoch="
                             + onEpoch + " reason=" + reason + " os=" + osVer[0] + "." + osVer[1] + " delay_imu_ms=800");
                     Handler h = mainHandler;
@@ -1300,7 +1313,11 @@ public final class HuaweiSmartAudioBridge {
                     imuRetryCount = 0;
                     imuRetryGen++;
                     hvsImuMode = 0;
-                    notifyHiechoScene(0, reason);
+                }
+                if (ok2) {
+                    // 固定空间模式（mode=2）没有 IMU Follow，但官方仍会调用 setLowLatencyMode(true)，
+                    // 空间场景同样保持 17；只有真正关闭 HVS（mode=0）才恢复默认 0。
+                    notifyHiechoScene(mode == 2 ? HIECHO_SCENE_GAME : HIECHO_SCENE_OFF, reason);
                 }
                 if (ok) {
                     log("stage=smart_audio_spp event=imu_proxy_off mode=" + mode
@@ -1619,7 +1636,9 @@ public final class HuaweiSmartAudioBridge {
         spatialMode = mode;
         confirmedSpatialMode = mode;
         confirmedSpatialRoom = spatialRoom;
-        if (mode != 1) notifyHiechoScene(0, "user_mode");
+        if (mode == 0) notifyHiechoScene(HIECHO_SCENE_OFF, "user_mode");
+        // 模式 1/2 都保持空间低延迟场景 17；A7 同步完成后由 syncSppMbbState 发送。
+        if (sppReady) scheduleSppSync("user_mode");
         Context context = currentContext();
         if (context != null) prefs(context).edit().putInt(KEY_SPATIAL_MODE, mode).apply();
         send(new Intent(ACTION_SPATIAL_SET).putExtra(EXTRA_SPATIAL_MODE, mode));

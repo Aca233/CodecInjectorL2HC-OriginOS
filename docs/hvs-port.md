@@ -427,3 +427,18 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 ### 低延迟模式现状（未完成）
 - `HuaweiSmartAudioBridge` 在 Follow ACK 后请求 `hiecho_scene scene=17`，但 native `send_audio_scene` 调用 `find_lcb_by_bd()` 返回 null：日志 `echo_lcb_missing`、`echo_audio_scene a=0 b=17`、`hvs_control event=hiecho_scene scene=17 ok=false`。
 - 因此低延迟场景值 17 尚未实际发到耳机；需继续查 L2CAP Echo LCB 在握手后不可用的原因，或确认华为真机低延迟场景使用的通道。此项与 HID guard 无关。
+
+## 2026-12-23 低延迟模式离线复核：补齐官方 Hiecho 场景状态机（极昼D）
+
+对照官方 `HwAdapterServiceEx` 与 AAM16 `SpatialAudioApi`，本轮发现并修复以下遗漏：
+
+1. **Hiecho 场景值不完整**：官方 `sendAudioScene` 在 HVS 开启时把普通前台（音乐/桌面等）映射为 `17`，把游戏前台（appType==9）映射为 `21=HIECHO_SCENE_SPATIAL_GAME`；关闭 HVS 后按音乐/游戏/默认分别可发 `16/17/0`。此前模块只允许 `17/0`，缺少 `16/21`。
+2. **固定空间模式漏发 scene**：AAM16 在 `mode==1`（跟随）和 `mode==2`（固定）都调用 `setLowLatencyMode(true)`；此前 `HuaweiSmartAudioBridge` 仅在 Follow ACK 且 `spatialMode==1` 时发 17，固定模式反而发 0，等于把耳侧低延迟关掉。现固定模式在 A7 同步成功后同样保持 17，只有 `mode==0` 才恢复 0。
+3. **发送时机过晚**：官方在 HVS 状态变化后异步发 `sendSceneTypeChange`，不等待 2B58 Follow ACK；模块改为蓝牙进程 `applySmartSpatial` 立即发 scene，并在 SmartAudio A7 同步成功时再发一次（dedup 由 SmartAudio 桥完成）。同时连接建立后 2.5s 补发一次，覆盖蓝牙重启 + 持久化 HVS 已开启的场景。
+4. **佩戴/单耳停止误清 scene**：`doSendImuStop` 发物理 `2B58 00` 时曾同时发 scene 0；官方单耳停止 IMU 不等于关闭低延迟模式，现只停 IMU，不改变 scene。
+5. **LCB 解析兜底**：`send_audio_scene` 用 Java MAC 转换的 RawAddress 曾在真机返回 `find_lcb_by_bd()==null`，而握手回调地址可成功。`send_request` 增加 6 字节逆序兜底并记一次 `echo_lcb_order_flip`，同时兼容两种字节序。
+
+未完成/后续真机确认：
+- 当前 HyperOS 无华为 AWARE `getAppType` 服务，模块暂不识别“游戏前台→21”，HVS 开启时统一发 17；后续若接入游戏前台检测再切 21。
+- 智慧音频“游戏低延迟/智能游戏低延迟”卡片走 MBB `2B 6C 01 01 01/00`（查询 `2B 6C 02 00/03 00`），与 Hiecho AudioMgmt scene 17 是两条独立路径；本轮未改其 UI/能力门禁，真机需确认点击后 SPP 日志出现 `rx_other cmd=6c` 及耳侧延迟变化。
+- 本轮已离线构建 `app-debug.apk` 成功；待手机连接后验证 `echo_lcb_order_flip`/`echo_req_sent`（svc=2）、`hvs_control event=hiecho_scene scene=17 ok=1`，再测试游戏前后台切换是否需要补 21。

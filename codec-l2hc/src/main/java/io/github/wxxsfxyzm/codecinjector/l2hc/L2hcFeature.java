@@ -1086,6 +1086,26 @@ public final class L2hcFeature implements CodecFeature {
         }
     }
 
+    /**
+     * 由蓝牙进程直接发送 Hiecho AudioMgmt 场景（极昼D）。
+     * 对齐官方 HwAdapterServiceEx.setLowLatencyMode / sendAudioScene：
+     * HVS 固定(2)与跟随(1)都保持 17=空间低延迟，关闭 HVS 才恢复 0；
+     * 不依赖 SmartAudio 进程是否存活，避免固定模式/重启蓝牙后漏发 scene。
+     */
+    private static void sendHiechoScene(BluetoothHost host, int scene, String reason) {
+        try {
+            BluetoothDevice device = host != null ? host.activeDevice() : null;
+            String addr = device != null ? device.getAddress() : null;
+            byte[] raw = macToRawAddress(addr);
+            boolean ok = raw != null && L2hcNative.nativeSendHiechoAudioScene(raw, scene);
+            log("stage=hvs_control event=hiecho_scene scene=" + scene + " ok=" + ok
+                    + " reason=" + reason + " addr=" + addr);
+        } catch (Throwable error) {
+            log("stage=hvs_control event=hiecho_scene_error scene=" + scene
+                    + " reason=" + reason + " error=" + error);
+        }
+    }
+
     private static byte[] parseHexBytes(String s) {
         if (s == null) return null;
         s = s.replace(" ", "").replace("\n", "").replace("\r", "");
@@ -1109,6 +1129,12 @@ public final class L2hcFeature implements CodecFeature {
             if (device == null) return;
             if (state == BluetoothProfile.STATE_CONNECTED) {
                 mbb.onDeviceConnected(device.getAddress());
+                if (hvsEnabled) {
+                    // Bluetooth 重启后持久化的 HVS 仍开启时，等 A2DP/echo 握手完成再补发一次 scene。
+                    host.handler.postDelayed(() -> {
+                        if (hvsEnabled) sendHiechoScene(host, 17, "connected_retry");
+                    }, 2500L);
+                }
                 if (!hvsWearManual) {
                     int resolved = HvsRoomMapper.wearingModeForProductName(safeDeviceName(device));
                     if (resolved >= 0 && resolved != hvsWearMode) {
@@ -1408,6 +1434,8 @@ public final class L2hcFeature implements CodecFeature {
         }
         L2hcNative.nativeSetHvsEnabled(hvsEnabled);
         L2hcNative.nativeSetHvsMode(hvsMode);
+        // 官方 setLowLatencyMode 对 HVS 固定/跟随两种模式都开启，关闭 HVS 才恢复默认。
+        sendHiechoScene(host, hvsEnabled ? 17 : 0, hvsEnabled ? "spatial_on" : "spatial_off");
         if (enable && (!wasEnabled || hvsMode != oldMode)) {
             // 开启或调整高清空间音频状态时，顺手关闭耳机侧独立空间音频，避免占用 L2HC/回落 AAC。
             L2hcMbbSpatial.get().requestIndependentOff(wasEnabled ? "mode_change" : "enable");

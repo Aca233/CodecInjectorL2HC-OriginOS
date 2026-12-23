@@ -97,13 +97,26 @@ constexpr uint8_t kAvdtDisconnectEvt = 0x11;
 
 bool send_request(const uint8_t* bd, const uint8_t* frame, int len) {
     if (!send_peer_req || !find_lcb_by_bd || !bd || len <= 0) return false;
-        // tBT_TRANSPORT_BR_EDR = 1。按地址解析 lcb，而不是去读 lcb+0x38：不依赖结构体布局。
-        //
+    // tBT_TRANSPORT_BR_EDR = 1。按地址解析 lcb，而不是去读 lcb+0x38：不依赖结构体布局。
     void* lcb = find_lcb_by_bd(bd, 1);
     if (!lcb) {
-                // 当没有 LCB 时，这个函数会在每个 10 ms A2DP 发包 tick 上触发；
-                // 无条件打印会把 logcat 刷爆，并拖累正在给我们音频补 padding 的同一个线程。
-                // 节流为每 10 秒一行（1024 次调用）。
+        // RawAddress 与 Java BluetoothDevice#getAddress() 的字节序在不同 ROM/调用
+        // 路径上曾出现相反情况：主动 Hiecho 用回调给的地址能成功，而广播场景用
+        // Java MAC 解析出的 RawAddress 可能匹配失败。这里对 6 字节做一次逆序兜底，
+        // 命中后记一次诊断，避免后续 scene/低延迟再次卡在 echo_lcb_missing。
+        uint8_t reversed[6] = {bd[5], bd[4], bd[3], bd[2], bd[1], bd[0]};
+        lcb = find_lcb_by_bd(reversed, 1);
+        if (lcb) {
+            static std::atomic<bool> logged_order_flip{false};
+            if (!logged_order_flip.exchange(true)) {
+                port::info("echo_lcb_order_flip", 1, 0);
+            }
+        }
+    }
+    if (!lcb) {
+        // 当没有 LCB 时，这个函数会在每个 10 ms A2DP 发包 tick 上触发；
+        // 无条件打印会把 logcat 刷爆，并拖累正在给我们音频补 padding 的同一个线程。
+        // 节流为每 10 秒一行（1024 次调用）。
         static unsigned int missing_logs;
         if ((missing_logs++ & 0x3ff) == 0)
             port::info("echo_lcb_missing", 0, 0);
