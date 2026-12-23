@@ -26,9 +26,11 @@ final class HvsLinkGuard {
      * 蓝牙重启后 HyperOS 的 PhonePolicy / HID Host 会抢先用手机侧发起 HID 连接，
      * FreeClip 2 在这种时序下接受 interrupt 通道后 5ms 又自己用 L2CAP Disconnect
      * Request 关掉，随后按 2B59 上报的头追彻底失效；而由耳机自身发起 HID 时一切正常
-     * （btsnoop 2026-12-23 10:17 vs 10:22）。这里在 HVS 开启时拦截手机侧对音频设备的
-     * connect(BluetoothDevice)，让 FreeClip 2 走耳机主动发起 HID 的路径；入站连接走
-     * native 回调，不经过此方法，不受影响（极昼D）。
+     * （btsnoop 2026-12-23 10:17 vs 10:22）。
+     * 注意：HID 拦截必须绑定 HVS 目标设备而不是 HVS 开关；否则蓝牙在 HVS 关闭时启动，
+     * 手机侧 HID 建链会把通道做坏，之后再打开 HVS 也无法恢复（极昼D）。
+     * 这里对目标音频设备始终拦截手机侧 connect(BluetoothDevice)，让 FreeClip 2 走
+     * 耳机主动发起 HID 的路径；入站连接走 native 回调，不经过此方法，不受影响。
      */
     static void install(final BluetoothHost host) {
         try {
@@ -65,12 +67,13 @@ final class HvsLinkGuard {
                         boolean isTarget = HvsController.targetAddr() != null
                                 ? HvsController.isTargetAddr(addr)
                                 : HvsTargets.isHuaweiHvsCandidate(device);
-                        if (HvsController.isEnabled() && audio && isTarget) {
+                        if (audio && isTarget) {
                             if (HvsController.targetAddr() == null) {
                                 HvsController.rememberTarget(device, "hid_guard");
                             }
                             L2hcFeature.log("stage=hvs_hid_guard event=skip_phone_connect addr="
-                                    + addr + " name=" + HvsTargets.safeDeviceName(device));
+                                    + addr + " hvs=" + HvsController.isEnabled()
+                                    + " name=" + HvsTargets.safeDeviceName(device));
                             return Boolean.FALSE;
                         }
                         return chain.proceed();
