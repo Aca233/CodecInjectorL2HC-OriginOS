@@ -1,0 +1,484 @@
+// 作者：极昼D
+package io.github.wxxsfxyzm.codecinjector.l2hc;
+
+import android.app.BroadcastOptions;
+import android.bluetooth.BluetoothCodecStatus;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import io.github.libxposed.api.XposedModuleInterface;
+import io.github.wxxsfxyzm.codecinjector.core.BluetoothHost;
+
+/** 高清空间音频（HVS 1.5）状态、房间/佩戴映射与华为智慧音频联动（极昼D）。 */
+final class HvsController {
+    private static final String PREF_HVS_ENABLED = "hvs_enabled";
+    private static final String PREF_HVS_MODE = "hvs_mode";
+    private static final String PREF_HVS_ROOM = "hvs_room";
+    private static final String PREF_HVS_USER_ROOM = "hvs_user_room";
+    private static final String PREF_HVS_WEAR_MODE = "hvs_wear_mode";
+    private static final String PREF_HVS_WEAR_MANUAL = "hvs_wear_manual";
+    private static final String PREF_HVS_TARGET_ADDR = "hvs_target_addr";
+
+    // 0=关闭，1=跟随头动，2=固定；与 native / L2hcMbbSpatial 的 HVS 模式编码一致。
+    static volatile boolean hvsEnabled;
+    static volatile int hvsMode = 2;
+    private static volatile int hvsRoom;
+    private static volatile int hvsUserRoom = HvsRoomMapper.ROOM_FIDELITY;
+    private static volatile int hvsWearMode = HvsRoomMapper.DEFAULT_WEAR;
+    private static volatile boolean hvsWearManual;
+    private static volatile String hvsTargetAddr;
+    private static volatile boolean hvsTargetConnected;
+    private static long imuProxyCount;
+
+    private HvsController() {
+    }
+
+    static void install(final BluetoothHost host, SharedPreferences prefs) {
+        final L2hcMbbSpatial mbb = L2hcMbbSpatial.get();
+        mbb.configure(host.context, host.handler, () -> {
+            try {
+                BluetoothDevice d = HvsTargets.activeDevice(host);
+                String activeAddr = d != null ? HvsTargets.normalizeAddr(d.getAddress()) : null;
+                String target = hvsTargetAddr;
+                if (target != null) {
+                    // 目标在线时优先返回目标；目标未连接时不回落到 activeDevice，
+                    // 防止 HVS 误把 SSC / AAC-ELD 设备当成 MBB 跟踪对象（极昼D）。
+                    if (activeAddr != null && activeAddr.equalsIgnoreCase(target)) return activeAddr;
+                    return hvsTargetConnected ? target : null;
+                }
+                if (d != null && (HvsTargets.isHuaweiHvsCandidate(d)
+                        || HvsTargets.isActiveL2hc(host, d))) {
+                    return activeAddr;
+                }
+                return null;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        });
+        restore(host, prefs);
+        registerConnectionListener(host);
+        registerSmartAudioReceiver(host);
+        HvsDebugReceiver.install(host);
+        HvsLinkGuard.install(host);
+    }
+
+    private static void restore(BluetoothHost host, SharedPreferences restored) {
+        if (restored != null) {
+            hvsEnabled = restored.getBoolean(PREF_HVS_ENABLED, false);
+            hvsMode = restored.getInt(PREF_HVS_MODE, 2);
+            if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
+            hvsTargetAddr = HvsTargets.normalizeAddr(restored.getString(PREF_HVS_TARGET_ADDR, null));
+            hvsTargetConnected = false;
+            hvsWearManual = restored.getBoolean(PREF_HVS_WEAR_MANUAL, false);
+            hvsWearMode = hvsWearManual
+                    ? HvsRoomMapper.clampWearingMode(
+                            restored.getInt(PREF_HVS_WEAR_MODE, HvsRoomMapper.DEFAULT_WEAR))
+                    : HvsRoomMapper.DEFAULT_WEAR;
+            if (restored.contains(PREF_HVS_USER_ROOM)) {
+                hvsUserRoom = HvsRoomMapper.normalizeUserRoom(
+                        restored.getInt(PREF_HVS_USER_ROOM, HvsRoomMapper.ROOM_FIDELITY));
+            } else {
+                // 兼容旧版本只存了最终 room_index 的情况：0..3 可直接当作声场模式。
+                hvsUserRoom = HvsRoomMapper.normalizeUserRoom(restored.getInt(PREF_HVS_ROOM, 0));
+            }
+            hvsRoom = HvsRoomMapper.mapRoomIndex(hvsUserRoom, hvsWearMode);
+            L2hcNative.nativeSetHvsEnabled(hvsEnabled);
+            L2hcNative.nativeSetHvsMode(hvsMode);
+            L2hcNative.nativeSetHvsRoom(hvsRoom);
+            L2hcMbbSpatial.get().updateHvsState(hvsEnabled, hvsMode);
+            HvsRateGuard.syncRestoredRate(hvsEnabled);
+            L2hcFeature.restoreSmartQualityPreference(restored);
+            L2hcFeature.log("stage=smart_audio event=restored quality_pref="
+                    + L2hcFeature.smartQualityPreferred
+                    + " hvs_enabled=" + hvsEnabled + " hvs_mode=" + hvsMode
+                    + " hvs_user_room=" + hvsUserRoom + " hvs_room=" + hvsRoom
+                    + " hvs_wear=" + hvsWearMode + " wear_manual=" + hvsWearManual
+                    + " hvs_target=" + hvsTargetAddr);
+        }
+        BluetoothDevice activeOnRestore = HvsTargets.activeDevice(host);
+        if (activeOnRestore != null && HvsTargets.isHuaweiHvsCandidate(activeOnRestore)
+                && hvsTargetAddr == null) {
+            rememberTarget(activeOnRestore, "restore_active");
+        }
+        if (activeOnRestore != null && isTargetAddr(activeOnRestore.getAddress())) {
+            hvsTargetConnected = true;
+            L2hcMbbSpatial.get().onDeviceConnected(hvsTargetAddr);
+        }
+    }
+
+    private static void registerConnectionListener(final BluetoothHost host) {
+        final L2hcMbbSpatial mbb = L2hcMbbSpatial.get();
+        host.addConnectionListener((device, state) -> {
+            if (device == null) return;
+            String addr = HvsTargets.normalizeAddr(device.getAddress());
+            if (state == BluetoothProfile.STATE_CONNECTED) {
+                boolean candidate = HvsTargets.isHuaweiHvsCandidate(device);
+                boolean target = addr != null && (addr.equalsIgnoreCase(hvsTargetAddr)
+                        || (candidate && (hvsTargetAddr == null || !hvsTargetConnected)));
+                if (!target) {
+                    L2hcFeature.log("stage=hvs_control event=skip_non_target_connected addr=" + addr
+                            + " name=" + HvsTargets.safeDeviceName(device));
+                    return;
+                }
+                if (hvsTargetAddr == null || !addr.equalsIgnoreCase(hvsTargetAddr)) {
+                    rememberTarget(device, "connected");
+                }
+                hvsTargetConnected = true;
+                mbb.onDeviceConnected(addr);
+                if (hvsEnabled) {
+                    // Bluetooth 重启后持久化的 HVS 仍开启时，等 A2DP/echo 握手完成再补发一次 scene。
+                    host.handler.postDelayed(() -> {
+                        if (hvsEnabled && hvsTargetConnected
+                                && addr.equalsIgnoreCase(hvsTargetAddr)) {
+                            sendHiechoScene(host, 17, "connected_retry");
+                        }
+                    }, 2500L);
+                }
+                if (!hvsWearManual) {
+                    int resolved = HvsRoomMapper.wearingModeForProductName(
+                            HvsTargets.safeDeviceName(device));
+                    if (resolved >= 0 && resolved != hvsWearMode) {
+                        setHvsWearMode(host.context, resolved, false);
+                        L2hcFeature.log("stage=hvs_room event=wear_auto wear=" + resolved
+                                + " wear_name=" + HvsRoomMapper.wearingName(resolved)
+                                + " room_index=" + hvsRoom);
+                    }
+                }
+            } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                if (addr != null && isTargetAddr(addr)) hvsTargetConnected = false;
+                mbb.onDeviceDisconnected(device.getAddress());
+            }
+        });
+    }
+
+    private static void registerSmartAudioReceiver(final BluetoothHost host) {
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_QUERY);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_QUALITY_SET);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_SPATIAL_SET);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_ROOM_SET);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_SPP_HEARTBEAT);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_IMU);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_HIECHO_SCENE);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_HVS_RECENTER);
+        host.context.registerReceiver(new BroadcastReceiver() {
+            @Override public void onReceive(Context ctx, Intent intent) {
+                if (intent == null) return;
+                String sender = getSentFromPackage();
+                if (!HuaweiSmartAudioBridge.PACKAGE.equals(sender)
+                        && !"com.android.shell".equals(sender)) {
+                    L2hcFeature.log("stage=smart_audio event=rejected_sender=" + sender);
+                    return;
+                }
+                String action = intent.getAction();
+                if (HuaweiSmartAudioBridge.ACTION_SPP_HEARTBEAT.equals(action)) {
+                    // SmartAudio 进程存活且持有独占 SPP 时，MBB 让出 RFCOMM 通道，避免
+                    // 数据通道反复被抢导致音效/手势/语音/佩戴等设备功能整行灰显（极昼D）。
+                    boolean ready = intent.getBooleanExtra(HuaweiSmartAudioBridge.EXTRA_SPP_READY, false);
+                    L2hcMbbSpatial.get().onSmartAudioHeartbeat(ready);
+                    return;
+                }
+                if (HuaweiSmartAudioBridge.ACTION_IMU.equals(action)) {
+                    float w = intent.getFloatExtra(HuaweiSmartAudioBridge.EXTRA_IMU_W, 1.0f);
+                    float x = intent.getFloatExtra(HuaweiSmartAudioBridge.EXTRA_IMU_X, 0.0f);
+                    float y = intent.getFloatExtra(HuaweiSmartAudioBridge.EXTRA_IMU_Y, 0.0f);
+                    float z = intent.getFloatExtra(HuaweiSmartAudioBridge.EXTRA_IMU_Z, 0.0f);
+                    L2hcNative.nativeSetHvsQuaternion(w, x, y, z);
+                    imuProxyCount++;
+                    if (imuProxyCount == 1 || imuProxyCount % 50 == 0) {
+                        L2hcFeature.log("stage=mbb event=rx_imu_proxy n=" + imuProxyCount
+                                + " hvs_q=" + w + "," + x + "," + y + "," + z);
+                    }
+                    return;
+                }
+                if (HuaweiSmartAudioBridge.ACTION_HVS_RECENTER.equals(action)) {
+                    boolean reset = L2hcNative.nativeHvsRecenter();
+                    L2hcFeature.log("stage=hvs_control event=hvs_recenter_ack reset="
+                            + (reset ? 1 : 0));
+                    return;
+                }
+                if (HuaweiSmartAudioBridge.ACTION_HIECHO_SCENE.equals(action)) {
+                    int scene = intent.getIntExtra(
+                            HuaweiSmartAudioBridge.EXTRA_HIECHO_SCENE, 0);
+                    sendHiechoScene(host, scene, "smart_audio");
+                    return;
+                }
+                if (HuaweiSmartAudioBridge.ACTION_QUERY.equals(action)) {
+                    sendSmartAudioState(ctx);
+                    L2hcFeature.log("stage=smart_audio event=query sender=" + sender);
+                    return;
+                }
+                if (HuaweiSmartAudioBridge.ACTION_QUALITY_SET.equals(action)) {
+                    boolean preferred = intent.getBooleanExtra(
+                            HuaweiSmartAudioBridge.EXTRA_QUALITY_PREFERRED, true);
+                    L2hcFeature.applySmartQuality(ctx, preferred);
+                } else if (HuaweiSmartAudioBridge.ACTION_SPATIAL_SET.equals(action)) {
+                    int mode = intent.getIntExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_MODE, 0);
+                    applySmartSpatial(ctx, mode, host);
+                } else if (HuaweiSmartAudioBridge.ACTION_ROOM_SET.equals(action)) {
+                    int room = intent.getIntExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, 0);
+                    applySmartAudioRoom(ctx, room);
+                }
+                sendSmartAudioState(ctx);
+                L2hcFeature.log("stage=smart_audio event=action=" + action + " sender=" + sender);
+            }
+        }, filter, null, host.handler, Context.RECEIVER_EXPORTED);
+    }
+
+    static boolean isEnabled() {
+        return hvsEnabled;
+    }
+
+    static int mode() {
+        return hvsMode;
+    }
+
+    static String targetAddr() {
+        return hvsTargetAddr;
+    }
+
+    static boolean isTargetDevice(BluetoothDevice device) {
+        return HvsTargets.isTargetDevice(device, hvsTargetAddr);
+    }
+
+    static boolean isTargetAddr(String addr) {
+        return HvsTargets.isTargetAddr(addr, hvsTargetAddr);
+    }
+
+    static void rememberTarget(BluetoothDevice device, String reason) {
+        if (device == null) return;
+        String addr = HvsTargets.normalizeAddr(device.getAddress());
+        if (addr == null) return;
+        if (!addr.equalsIgnoreCase(hvsTargetAddr)) {
+            hvsTargetAddr = addr;
+            hvsTargetConnected = false;
+            SharedPreferences current = L2hcFeature.prefs;
+            if (current != null) {
+                current.edit().putString(PREF_HVS_TARGET_ADDR, addr).apply();
+            }
+            L2hcFeature.log("stage=hvs_target event=set addr=" + addr + " reason=" + reason);
+        }
+    }
+
+    static void onL2hcCurrent(BluetoothHost host, BluetoothDevice device) {
+        if (device == null) return;
+        // 连接回调时设备名偶尔尚未就绪导致连接监听跳过；L2HC 已协商成功时补登记目标，
+        // 并补做 MBB 会话/场景重试，避免升级后首连 HVS 不生效（极昼D）。
+        if (!HvsTargets.isHuaweiHvsCandidate(device)) return;
+        if (hvsTargetAddr != null && hvsTargetConnected) return;
+        rememberTarget(device, "l2hc_current");
+        String targetNow = hvsTargetAddr;
+        if (targetNow == null
+                || !targetNow.equalsIgnoreCase(HvsTargets.normalizeAddr(device.getAddress()))) {
+            return;
+        }
+        hvsTargetConnected = true;
+        L2hcMbbSpatial.get().onDeviceConnected(targetNow);
+        if (hvsEnabled) {
+            L2hcMbbSpatial.get().updateHvsState(true, hvsMode);
+            host.handler.postDelayed(() -> {
+                if (hvsEnabled && hvsTargetConnected) {
+                    sendHiechoScene(host, 17, "l2hc_ready");
+                }
+            }, 1500L);
+        }
+    }
+
+    static void sendHiechoScene(BluetoothHost host, int scene, String reason) {
+        try {
+            // Hiecho AudioMgmt 场景只发给已记录的 HVS 目标设备；不能退回 activeDevice，
+            // 否则双连接或 HVS 状态残留时会把 scene 发到 SSC / AAC-ELD 设备的通道（极昼D）。
+            String addr = hvsTargetAddr;
+            BluetoothDevice active = HvsTargets.activeDevice(host);
+            if (addr == null && active != null && HvsTargets.isHuaweiHvsCandidate(active)) {
+                rememberTarget(active, "scene_" + reason);
+                addr = HvsTargets.normalizeAddr(active.getAddress());
+            }
+            if (addr == null) {
+                L2hcFeature.log("stage=hvs_control event=hiecho_scene scene=" + scene
+                        + " ok=false reason=" + reason + " skip=no_hvs_target");
+                return;
+            }
+            byte[] raw = HvsTargets.macToRawAddress(addr);
+            boolean ok = raw != null && L2hcNative.nativeSendHiechoAudioScene(raw, scene);
+            L2hcFeature.log("stage=hvs_control event=hiecho_scene scene=" + scene + " ok=" + ok
+                    + " reason=" + reason + " addr=" + addr);
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=hvs_control event=hiecho_scene_error scene=" + scene
+                    + " reason=" + reason + " error=" + error);
+        }
+    }
+
+    private static void persistHvsEnabledMode() {
+        SharedPreferences current = L2hcFeature.prefs;
+        if (current != null) {
+            current.edit()
+                    .putBoolean(PREF_HVS_ENABLED, hvsEnabled)
+                    .putInt(PREF_HVS_MODE, hvsMode)
+                    .apply();
+        }
+    }
+
+    static void applySmartSpatial(Context ctx, int requestedMode, BluetoothHost host) {
+        if (requestedMode < 0 || requestedMode > 2) {
+            L2hcFeature.log("stage=smart_audio_spatial event=invalid_mode mode=" + requestedMode);
+            return;
+        }
+        boolean enable = requestedMode != 0;
+        boolean wasEnabled = hvsEnabled;
+        int oldMode = hvsMode;
+        if (enable) hvsMode = requestedMode;
+        if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
+        hvsEnabled = enable;
+        if (enable) {
+            // 仅当当前设备是 HVS 候选设备（华为产品名命中或当前是 L2HC）时才更新目标，
+            // 防止在 SSC / AAC-ELD 连接上误把非目标设备记为 HVS 目标（极昼D）。
+            BluetoothDevice active = HvsTargets.activeDevice(host);
+            if (active != null && (HvsTargets.isHuaweiHvsCandidate(active)
+                    || HvsTargets.isActiveL2hc(host, active))) {
+                rememberTarget(active, "spatial_enable");
+                String activeAddr = HvsTargets.normalizeAddr(active.getAddress());
+                if (activeAddr != null && activeAddr.equalsIgnoreCase(hvsTargetAddr)) {
+                    hvsTargetConnected = true;
+                }
+            }
+        }
+        if (hvsEnabled) {
+            // 开启（或已开启时再点模式）统一把有效采样率切到 48 kHz，等价开发者选项选 48k。
+            HvsRateGuard.enforce(host, wasEnabled ? "spatial_mode" : "spatial_enable");
+        } else if (wasEnabled) {
+            HvsRateGuard.restore(host, "spatial_disable");
+        }
+        L2hcNative.nativeSetHvsEnabled(hvsEnabled);
+        L2hcNative.nativeSetHvsMode(hvsMode);
+        // 官方 setLowLatencyMode 对 HVS 固定/跟随两种模式都开启，关闭 HVS 才恢复默认。
+        sendHiechoScene(host, hvsEnabled ? 17 : 0, hvsEnabled ? "spatial_on" : "spatial_off");
+        if (enable && (!wasEnabled || hvsMode != oldMode)) {
+            // 开启或调整高清空间音频状态时，顺手关闭耳机侧独立空间音频，避免占用 L2HC/回落 AAC。
+            L2hcMbbSpatial.get().requestIndependentOff(wasEnabled ? "mode_change" : "enable");
+        }
+        L2hcMbbSpatial.get().updateHvsState(hvsEnabled, hvsMode);
+        persistHvsEnabledMode();
+        L2hcFeature.log("stage=smart_audio_spatial event=applied enabled=" + hvsEnabled
+                + " mode=" + hvsMode + " user_room=" + hvsUserRoom
+                + " room_index=" + hvsRoom + " wear=" + hvsWearMode);
+    }
+
+    static void applyHvsRoom(Context ctx, int room) {
+        if (room < 0 || room > 24) {
+            L2hcFeature.log("stage=hvs_room event=invalid_room room=" + room);
+            return;
+        }
+        hvsRoom = room;
+        L2hcNative.nativeSetHvsRoom(hvsRoom);
+        SharedPreferences current = L2hcFeature.prefs;
+        if (current != null) current.edit().putInt(PREF_HVS_ROOM, hvsRoom).apply();
+        L2hcFeature.log("stage=hvs_room event=applied room_index=" + hvsRoom);
+    }
+
+    /**
+     * SmartAudio 的声场模式（0..3）走模块已有的 25 组 HVS 房间逻辑：
+     * 按 AAM ExtendedRoomModeUtil 规则把「用户声场 + 佩戴分组」换算为 0..24 的最终索引，
+     * 再复用 nativeSetHvsRoom 重新加载对应 room_XX.bin（极昼D）。
+     */
+    static void applySmartAudioRoom(Context ctx, int userRoom) {
+        int normalized = HvsRoomMapper.normalizeUserRoom(userRoom);
+        int mapped = HvsRoomMapper.mapRoomIndex(normalized, hvsWearMode);
+        int previousUserRoom = hvsUserRoom;
+        hvsUserRoom = normalized;
+        SharedPreferences current = L2hcFeature.prefs;
+        if (current != null) {
+            current.edit()
+                    .putInt(PREF_HVS_USER_ROOM, hvsUserRoom)
+                    .putInt(PREF_HVS_WEAR_MODE, hvsWearMode)
+                    .apply();
+        }
+        if (hvsEnabled && normalized != previousUserRoom) {
+            L2hcMbbSpatial.get().requestIndependentOff("room_change");
+        }
+        applyHvsRoom(ctx, mapped);
+        L2hcFeature.log("stage=hvs_room event=smart_mapped user_room=" + normalized
+                + " room_name=" + HvsRoomMapper.roomName(normalized)
+                + " wear=" + hvsWearMode
+                + " wear_name=" + HvsRoomMapper.wearingName(hvsWearMode)
+                + " room_index=" + mapped);
+    }
+
+    static void setHvsWearMode(Context ctx, int wear, boolean manual) {
+        hvsWearMode = HvsRoomMapper.clampWearingMode(wear);
+        hvsWearManual = manual;
+        SharedPreferences current = L2hcFeature.prefs;
+        if (current != null) {
+            current.edit()
+                    .putInt(PREF_HVS_WEAR_MODE, hvsWearMode)
+                    .putBoolean(PREF_HVS_WEAR_MANUAL, hvsWearManual)
+                    .apply();
+        }
+        applySmartAudioRoom(ctx, hvsUserRoom);
+        L2hcFeature.log("stage=hvs_room event=wear_changed wear=" + hvsWearMode
+                + " wear_name=" + HvsRoomMapper.wearingName(hvsWearMode)
+                + " manual=" + hvsWearManual);
+    }
+
+    static void sendSmartAudioState(Context ctx) {
+        if (ctx == null) return;
+        try {
+            BroadcastOptions options = BroadcastOptions.makeBasic();
+            options.setShareIdentityEnabled(true);
+            Intent state = new Intent(HuaweiSmartAudioBridge.ACTION_STATE)
+                    .setPackage(HuaweiSmartAudioBridge.PACKAGE)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_PREFERRED,
+                            L2hcFeature.smartQualityPreferred)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_MODE,
+                            L2hcFeature.qualityMode)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_ENABLED, hvsEnabled)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_MODE, hvsEnabled ? hvsMode : 0)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_MODE, hvsMode)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, hvsUserRoom)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_STREAM_ACTIVE,
+                            L2hcMbbSpatial.get().isHvsStreamActive());
+            ctx.sendBroadcast(state, null, options.toBundle());
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=smart_audio event=state_send_error error=" + error);
+        }
+    }
+
+    static void debugSetMode(Context ctx, int mode) {
+        if (mode < 0 || mode > 2) {
+            L2hcFeature.log("stage=hvs_control event=invalid_mode mode=" + mode);
+            return;
+        }
+        hvsMode = mode;
+        L2hcNative.nativeSetHvsMode(hvsMode);
+        L2hcMbbSpatial.get().updateHvsState(hvsEnabled, hvsMode);
+        persistHvsEnabledMode();
+        sendSmartAudioState(ctx);
+    }
+
+    static void debugSetWear(Context ctx, BluetoothHost host, int wear) {
+        if (wear == -1) {
+            // -1=清除手动覆盖，回到按连接设备名自动匹配（未命中则 default halfInEar）。
+            String activeName = HvsTargets.safeDeviceName(HvsTargets.activeDevice(host));
+            int resolved = HvsRoomMapper.wearingModeForProductName(activeName);
+            if (resolved < 0) resolved = HvsRoomMapper.DEFAULT_WEAR;
+            setHvsWearMode(ctx, resolved, false);
+            sendSmartAudioState(ctx);
+        } else if (wear < HvsRoomMapper.WEAR_IN_EAR || wear > HvsRoomMapper.WEAR_OTHERS) {
+            L2hcFeature.log("stage=hvs_control event=invalid_wear wear=" + wear);
+        } else {
+            setHvsWearMode(ctx, wear, true);
+            sendSmartAudioState(ctx);
+        }
+    }
+
+    static String debugConfigLine() {
+        return "hvs_enabled=" + hvsEnabled + " hvs_mode=" + hvsMode
+                + " user_room=" + hvsUserRoom + " room_index=" + hvsRoom
+                + " wear=" + hvsWearMode + " wear_name="
+                + HvsRoomMapper.wearingName(hvsWearMode);
+    }
+}

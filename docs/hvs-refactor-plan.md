@@ -3,6 +3,11 @@
 > 范围：`G:\DB\CodecInjector` 的 `space` 分支相对 `main` 的全部改动（29 files, +7105 / -19）。
 > 目标：清理排障期遗留代码，按职责整合分散实现，尽量贴近上游 `SscFeature` / `BudsSettingsBridge` 的组织方式，同时消除 HVS 对蓝牙主线程、音频线程和 SmartAudio 进程的额外开销。
 > 本文件只描述计划，不改变当前已真机验证的行为。
+>
+> 进度（2026-12-23）：
+> - Phase 1 已完成并提交（`b8914a9`）：清理 BLE/UUID 探针、A7 覆盖与 native stream 回调死链。
+> - Phase 2/3 已完成并提交：按上游 `SscFeature` 同包拆类的做法，在 `io.github.wxxsfxyzm.codecinjector.l2hc` 同包新增 `HvsTargets` / `HvsRateGuard` / `HvsLinkGuard` / `HvsController` / `HvsDebugReceiver`，`L2hcFeature` 只保留薄接入点；共享协议切包与 SmartAudio 状态机统一留给 Phase 4。
+> - 无 SSC 真机，SSC 隔离仅做静态核对；Phase 4/5/6 待续。
 
 ## 1. 复盘结论
 
