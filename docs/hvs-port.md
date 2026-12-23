@@ -445,3 +445,26 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 ### 低延迟场景真机验证（ed35afed，2026-12-23 13:51）
 - 新 APK 安装并重启蓝牙后：`echo_lcb_order_flip`（逆序地址兜底命中）、`echo_req_sent a=9 b=2`、`echo_audio_scene a=1 b=17`、`echo_rx_rsp a=513 b=9`（耳机应答 AudioMgmt 0x0201），Hiecho scene 17 已真正送达。
 - 用户反馈低延迟模式听感正常，但偶发短暂断音。同期 BQR 多次上报 `A2DP choppy(0x03)`（mGlitchCount 1~3，RSSI -50~-59，linkQuality=MEDIUM，retransmission/noRx 偏高），未见 codec fallback/reconfigure 或 Hiecho 场景重复发送；初步判断为 640k L2HC 在中等链路质量下的空口 choppy，而非低延迟场景逻辑本身。
+
+## 2026-12-23 HVS 代码质量复核：隔离 HVS 目标设备，避免影响 SSC / AAC-ELD（极昼D）
+
+复核 `space` 分支相对 `main` 的 HVS / 低延迟改动，重点检查单连 SSC 与 L2HC + SSC 双连接场景。结论：没有改动 SSC / AAC-ELD 的 codec 注册或编码路径（`l2hc_interface.cpp` 的 `hvs::begin_stream/process_24bit/end_stream` 只在 L2HC 编码器 init/send/cleanup 内调用，SSC/ALED 不经过）；风险集中在 `L2hcFeature` 使用进程级 `hvsEnabled` 等全局状态、却没有按设备隔离，导致 HVS 开启且连接非目标设备时可能发生跨设备副作用：
+
+- `HidHostService.connect(BluetoothDevice)` HID 守卫对任何 `AUDIO_VIDEO` 设备生效，单连 SSC 时若 HVS 状态残留会拦截手机侧 HID 连接。
+- `registerAutoSelect` 的 HVS 干净重连修复会断开当前设备的 A2DP；若当前是支持 L2HC 的非目标设备或 HVS 状态残留，可能误断。
+- `sendHiechoScene` 与 SmartAudio `ACTION_HIECHO_SCENE` 广播都取 `host.activeDevice()` 发 Hiecho scene；双连接时 active 可能是 SSC/ALED 设备。
+- `L2hcMbbSpatial` 的 MAC supplier、`onDeviceConnected` 对所有设备生效；HVS 开启时会对刚连接的非目标设备尝试打开 SPP/RFCOMM 或改写 `currentMac`。
+- 连接监听对任意设备 2.5s 后补发 scene 17；`registerQuality` 的 48 kHz 强制分支只按 `hvsEnabled` 判断，未绑定目标设备。
+
+本次修复（`L2hcFeature.java`）：
+
+1. 新增持久化的 HVS 目标设备 `hvs_target_addr` 与内存 `hvsTargetConnected`；由 `isHuaweiHvsCandidate`（AAM16 产品名映射命中）、HVS 开启时的 L2HC 当前设备、L2HC 协商回调或连接回调共同登记；`rememberHvsTarget` 写回 Prefs。
+2. HID 守卫、autoSelect HVS 修复、48 kHz 强制分支、L2HC 握手补登记/场景重试、`connected_retry` scene 17 均只在 HVS 目标设备上执行；非目标设备直接 log `skip_non_target_connected` 并走原逻辑。
+3. `sendHiechoScene` 改为只向 `hvsTargetAddr` 发送，未登记时仅允许从华为产品名候选设备补登记，绝不回落到任意 `activeDevice`；SmartAudio 的 `ACTION_HIECHO_SCENE` 广播复用同一路径。
+4. `L2hcMbbSpatial` supplier 在目标已登记时只返回该目标（在线或 active 匹配时），不向 SSC/ALED active 回落；连接监听只对目标设备调用 `mbb.onDeviceConnected`，非目标不建立 SPP/跟踪；断开仅清目标在线标记。
+5. `applySmartSpatial` 开启时仅在当前设备是华为产品候选或当前为 L2HC 时更新目标，避免在 SSC/ALED 连接上误记目标。
+6. 兼容旧安装未存目标地址：首次连接或 L2HC codec 回调按产品名补登记，并补做 MBB 会话与 scene 17；蓝牙重启恢复 Prefs 后若 active 已是目标，会重新标记在线并触发 `onDeviceConnected`。
+
+未改动/确认无影响：`l2hc_codec.cpp` 的 `hvs_hid::install` 只观察并原样转发 `bta_hh_co_data`，不拦截其他 HID；`l2c_echo_hook` 的 LCB 逆序兜底只影响 Hiecho 主动请求发送，且在回调里始终转发原 `l2c_echo_data_cb`；`HuaweiSmartAudioBridge` 仅注入 `com.huawei.smartaudio` 进程，不 hook 系统蓝牙服务。遗留：`HuaweiSmartAudioBridge` 心跳会让 MBB 让出 SPP，但只影响目标 MBB，不影响 SSC/ALED；HVS 关闭时若仅连接 SSC，不再有任何 HVS 主动动作。
+
+构建：`gradle :app:assembleDebug` 通过（仅有既有 deprecated API 注记）；未改动真机/未安装，待下次手机连接回归单连 SSC 与双连接。
