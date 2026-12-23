@@ -28,6 +28,11 @@ constexpr uint32_t kChannels = 2;
 constexpr uint32_t kBits = 24;
 constexpr uint32_t kBytesPerSample = kBits / 8;
 constexpr uint32_t kIntervalMs = 10;
+// 发包节拍平滑（极昼D）：在栈里预置 2 帧 lookahead，吸收 A2DP enqueue 回调
+// 的 19~30ms 抖动，避免回调空档把耳机 jitter buffer 抽空造成周期性瞬断。
+// 代价是固定约 20ms 音频延迟；可通过开关回退到无 lookahead 的旧行为。
+constexpr bool kPacingLeadOn = true;
+constexpr uint32_t kPacingLeadFrames = 2;
 
 // 码率（kbps）。阶梯不是固定的，而是由*协商到的码率掩码*生成：
 // 掩码的档位表见 l2hc_codec_info.h（bit4..bit11 = 96/144/192/256/320/528/640/960）。
@@ -340,13 +345,21 @@ void send_frames(uint64_t /*timestamp_us*/) {
     if (pacing_clock == 0) pacing_clock = now;
     uint64_t elapsed = now > pacing_clock ? now - pacing_clock : 0;
     const uint64_t slot = static_cast<uint64_t>(kIntervalMs) * 1000;
-    uint32_t due = static_cast<uint32_t>(elapsed / slot);
     // 长时间停顿（AVRCP 暂停 / codec 重启）不能一口气倒出一堆陈旧帧。
     // 重新锚定到当前时刻，只发一帧新鲜帧。
-    if (elapsed > 100 * 1000) {
+    const bool resumed_after_pause = elapsed > 100 * 1000;
+    if (resumed_after_pause) {
         pacing_clock = now;
-        due = 1;
+        elapsed = 0;
     }
+    const uint64_t lead = kPacingLeadOn
+            ? static_cast<uint64_t>(kPacingLeadFrames) * slot : 0;
+    const uint64_t target = now + lead;
+    const uint64_t ahead = target > pacing_clock ? target - pacing_clock : 0;
+    // 用四舍五入而不是向下取整，把 19ms tick 留下的 9ms 残差及时补回来；
+    // lead 则让栈里始终有 2 帧可发，回调短暂停顿时空气链路不会出现空档。
+    uint32_t due = resumed_after_pause
+            ? 1 : static_cast<uint32_t>((ahead + slot / 2) / slot);
     if (due == 0) return;
     if (due > 4) due = 4;  // 限制单次回调的补帧量
 
