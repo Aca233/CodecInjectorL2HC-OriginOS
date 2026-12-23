@@ -50,6 +50,10 @@ public final class L2hcFeature implements CodecFeature {
     private static volatile boolean hvsEnabled;
     private static volatile int hvsMode = 2;
     private static volatile int hvsRoom;
+    // HVS 目标设备（MAC）与在线标记：HVS 的 HID 守卫、A2DP 修复、Hiecho 场景和 MBB
+    // 跟踪都只作用于目标设备，避免全局 HVS 状态误伤仅连接的 SSC / AAC-ELD 设备（极昼D）。
+    private static volatile String hvsTargetAddr;
+    private static volatile boolean hvsTargetConnected;
     // SmartAudio 侧传来的用户声场模式（0=FIDELITY/1=BOOK/2=MOVIE/3=MUSIC/4=LOWPOWER）与佩戴分组（0..4）。
     // 最终 HVS 配置索引 hvsRoom = hvsUserRoom + SCENE * hvsWearMode（极昼D）。
     private static volatile int hvsUserRoom;
@@ -77,6 +81,7 @@ public final class L2hcFeature implements CodecFeature {
     private static final String PREF_HVS_USER_ROOM = "hvs_user_room";
     private static final String PREF_HVS_WEAR_MODE = "hvs_wear_mode";
     private static final String PREF_HVS_WEAR_MANUAL = "hvs_wear_manual";
+    private static final String PREF_HVS_TARGET_ADDR = "hvs_target_addr";
     // 档位扩展到 0..4 后的一次性迁移标记。旧语义 1=640/2=320/3=192，
     // 新语义 1=960/2=640/3=320/4=192；迁移把老值 +1，保住用户原来的固定 640。
     private static final String PREF_QUALITY_MIGRATED = "quality_v2_migrated";
@@ -471,8 +476,14 @@ public final class L2hcFeature implements CodecFeature {
                                         + " index=" + CODEC.index + " reason=" + reason
                                         + " select_codec_only=1");
                             } else if (!cur && kRespectPeerCodec) {
-                                if (hvsEnabled) {
+                                if (hvsEnabled && isHvsTargetDevice(device)) {
                                     // 高清空间音频依赖 L2HC；但 MIUI 上 AAC→L2HC 原地 reconfig
+                                    // 注意：只对 HVS 目标设备做干净重连修复，HVS 开启时若当前
+                                    // 连接的是 SSC / AAC-ELD 等其他设备，仍走尊重耳机协商的分支，
+                                    // 避免误断非目标设备的 A2DP（极昼D）。
+                                    if (hvsTargetAddr == null) {
+                                        rememberHvsTarget(device, "auto_repair");
+                                    }
                                     // 会触发 APM handleDeviceConfigChange -38，导致 A2DP 被移出
                                     // 音频策略、声音回落到扬声器。改为 A2DP 干净重连，让 L2HC
                                     // 在初始建链协商阶段生效（极昼D）。
@@ -928,7 +939,8 @@ public final class L2hcFeature implements CodecFeature {
 
                 // 高清空间音频开启时强制走 48 kHz：等价于在开发者选项里选择 48 kHz，
                 // 不走“把用户请求写回 96k”的分支，避免 HVS 被静默旁路（极昼D）。
-                if (hvsEnabled) {
+                // 只约束 HVS 目标设备，不影响其他 L2HC 或 SSC / AAC-ELD 设备。
+                if (hvsEnabled && isHvsTargetDevice(device)) {
                     if (savedRateHz() != 48000) setRatePreference(48000);
                     if (chosenHz == 48000) {
                         rateCorrectTries.remove(addr);
@@ -999,6 +1011,26 @@ public final class L2hcFeature implements CodecFeature {
         host.addCodecListener((device, status) -> {
             BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
             if (current == null || !CODEC.matches(current)) return;
+            if (isHuaweiHvsCandidate(device)
+                    && (hvsTargetAddr == null || !hvsTargetConnected)) {
+                // 连接回调时设备名偶尔尚未就绪导致连接监听跳过；L2HC 已协商成功时补登记目标，
+                // 并补做 MBB 会话/场景重试，避免升级后首连 HVS 不生效（极昼D）。
+                rememberHvsTarget(device, "l2hc_current");
+                String targetNow = hvsTargetAddr;
+                if (targetNow != null
+                        && targetNow.equalsIgnoreCase(normalizeAddr(device.getAddress()))) {
+                    hvsTargetConnected = true;
+                    L2hcMbbSpatial.get().onDeviceConnected(targetNow);
+                    if (hvsEnabled) {
+                        L2hcMbbSpatial.get().updateHvsState(true, hvsMode);
+                        host.handler.postDelayed(() -> {
+                            if (hvsEnabled && hvsTargetConnected) {
+                                sendHiechoScene(host, 17, "l2hc_ready");
+                            }
+                        }, 1500L);
+                    }
+                }
+            }
             // 协商完成后把真实阶梯同步给 Settings，让开发者选项显示真实 kbps。
             broadcastState(host.context);
             if (rateTask[0] != null) host.handler.removeCallbacks(rateTask[0]);
@@ -1094,8 +1126,19 @@ public final class L2hcFeature implements CodecFeature {
      */
     private static void sendHiechoScene(BluetoothHost host, int scene, String reason) {
         try {
-            BluetoothDevice device = host != null ? host.activeDevice() : null;
-            String addr = device != null ? device.getAddress() : null;
+            // Hiecho AudioMgmt 场景只发给已记录的 HVS 目标设备；不能退回 activeDevice，
+            // 否则双连接或 HVS 状态残留时会把 scene 发到 SSC / AAC-ELD 设备的通道（极昼D）。
+            String addr = hvsTargetAddr;
+            BluetoothDevice active = activeDeviceOrNull(host);
+            if (addr == null && active != null && isHuaweiHvsCandidate(active)) {
+                rememberHvsTarget(active, "scene_" + reason);
+                addr = normalizeAddr(active.getAddress());
+            }
+            if (addr == null) {
+                log("stage=hvs_control event=hiecho_scene scene=" + scene
+                        + " ok=false reason=" + reason + " skip=no_hvs_target");
+                return;
+            }
             byte[] raw = macToRawAddress(addr);
             boolean ok = raw != null && L2hcNative.nativeSendHiechoAudioScene(raw, scene);
             log("stage=hvs_control event=hiecho_scene scene=" + scene + " ok=" + ok
@@ -1119,20 +1162,47 @@ public final class L2hcFeature implements CodecFeature {
         final L2hcMbbSpatial mbb = L2hcMbbSpatial.get();
         mbb.configure(host.context, host.handler, () -> {
             try {
-                BluetoothDevice d = host.activeDevice();
-                return d != null ? d.getAddress() : null;
+                BluetoothDevice d = activeDeviceOrNull(host);
+                String activeAddr = d != null ? normalizeAddr(d.getAddress()) : null;
+                String target = hvsTargetAddr;
+                if (target != null) {
+                    // 目标在线时优先返回目标；目标未连接时不回落到 activeDevice，
+                    // 防止 HVS 误把 SSC / AAC-ELD 设备当成 MBB 跟踪对象（极昼D）。
+                    if (activeAddr != null && activeAddr.equalsIgnoreCase(target)) return activeAddr;
+                    return hvsTargetConnected ? target : null;
+                }
+                if (d != null && (isHuaweiHvsCandidate(d) || isActiveL2hc(host, d))) {
+                    return activeAddr;
+                }
+                return null;
             } catch (Throwable ignored) {
                 return null;
             }
         });
         host.addConnectionListener((device, state) -> {
             if (device == null) return;
+            String addr = normalizeAddr(device.getAddress());
             if (state == BluetoothProfile.STATE_CONNECTED) {
-                mbb.onDeviceConnected(device.getAddress());
+                boolean candidate = isHuaweiHvsCandidate(device);
+                boolean target = addr != null && (addr.equalsIgnoreCase(hvsTargetAddr)
+                        || (candidate && (hvsTargetAddr == null || !hvsTargetConnected)));
+                if (!target) {
+                    log("stage=hvs_control event=skip_non_target_connected addr=" + addr
+                            + " name=" + safeDeviceName(device));
+                    return;
+                }
+                if (hvsTargetAddr == null || !addr.equalsIgnoreCase(hvsTargetAddr)) {
+                    rememberHvsTarget(device, "connected");
+                }
+                hvsTargetConnected = true;
+                mbb.onDeviceConnected(addr);
                 if (hvsEnabled) {
                     // Bluetooth 重启后持久化的 HVS 仍开启时，等 A2DP/echo 握手完成再补发一次 scene。
                     host.handler.postDelayed(() -> {
-                        if (hvsEnabled) sendHiechoScene(host, 17, "connected_retry");
+                        if (hvsEnabled && hvsTargetConnected
+                                && addr.equalsIgnoreCase(hvsTargetAddr)) {
+                            sendHiechoScene(host, 17, "connected_retry");
+                        }
                     }, 2500L);
                 }
                 if (!hvsWearManual) {
@@ -1145,6 +1215,7 @@ public final class L2hcFeature implements CodecFeature {
                     }
                 }
             } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                if (addr != null && isHvsTargetAddr(addr)) hvsTargetConnected = false;
                 mbb.onDeviceDisconnected(device.getAddress());
             }
         });
@@ -1426,6 +1497,18 @@ public final class L2hcFeature implements CodecFeature {
         if (enable) hvsMode = requestedMode;
         if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
         hvsEnabled = enable;
+        if (enable) {
+            // 仅当当前设备是 HVS 候选设备（华为产品名命中或当前是 L2HC）时才更新目标，
+            // 防止在 SSC / AAC-ELD 连接上误把非目标设备记为 HVS 目标（极昼D）。
+            BluetoothDevice active = activeDeviceOrNull(host);
+            if (active != null && (isHuaweiHvsCandidate(active) || isActiveL2hc(host, active))) {
+                rememberHvsTarget(active, "spatial_enable");
+                String activeAddr = normalizeAddr(active.getAddress());
+                if (activeAddr != null && activeAddr.equalsIgnoreCase(hvsTargetAddr)) {
+                    hvsTargetConnected = true;
+                }
+            }
+        }
         if (hvsEnabled) {
             // 开启（或已开启时再点模式）统一把有效采样率切到 48 kHz，等价开发者选项选 48k。
             enforceHvsRate(host, wasEnabled ? "spatial_mode" : "spatial_enable");
@@ -1493,6 +1576,65 @@ public final class L2hcFeature implements CodecFeature {
             return device.getName();
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private static String normalizeAddr(String addr) {
+        if (addr == null) return null;
+        String normalized = addr.trim().toUpperCase(java.util.Locale.ROOT);
+        return normalized.length() == 17 ? normalized : null;
+    }
+
+    private static BluetoothDevice activeDeviceOrNull(BluetoothHost host) {
+        if (host == null) return null;
+        try {
+            return host.activeDevice();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isActiveL2hc(BluetoothHost host, BluetoothDevice device) {
+        if (host == null || device == null) return false;
+        try {
+            BluetoothCodecStatus status = host.codecStatus(device);
+            BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
+            return current != null && CODEC.matches(current);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isHuaweiHvsCandidate(BluetoothDevice device) {
+        return HvsRoomMapper.wearingModeForProductName(safeDeviceName(device)) >= 0;
+    }
+
+    private static boolean isHvsTargetDevice(BluetoothDevice device) {
+        if (device == null) return false;
+        String addr = normalizeAddr(device.getAddress());
+        String target = hvsTargetAddr;
+        if (target != null) return target.equalsIgnoreCase(addr);
+        return isHuaweiHvsCandidate(device);
+    }
+
+    private static boolean isHvsTargetAddr(String addr) {
+        String target = hvsTargetAddr;
+        if (target == null || addr == null) return false;
+        return target.equalsIgnoreCase(normalizeAddr(addr));
+    }
+
+    private static void rememberHvsTarget(BluetoothDevice device, String reason) {
+        if (device == null) return;
+        String addr = normalizeAddr(device.getAddress());
+        if (addr == null) return;
+        if (!addr.equalsIgnoreCase(hvsTargetAddr)) {
+            hvsTargetAddr = addr;
+            hvsTargetConnected = false;
+            SharedPreferences current = prefs;
+            if (current != null) {
+                current.edit().putString(PREF_HVS_TARGET_ADDR, addr).apply();
+            }
+            log("stage=hvs_target event=set addr=" + addr + " reason=" + reason);
         }
     }
 
@@ -1570,9 +1712,14 @@ public final class L2hcFeature implements CodecFeature {
                                     == BluetoothClass.Device.Major.AUDIO_VIDEO;
                         } catch (Throwable ignored) {
                         }
-                        if (hvsEnabled && audio) {
+                        String addr = device != null ? normalizeAddr(device.getAddress()) : null;
+                        boolean isTarget = hvsTargetAddr != null
+                                ? isHvsTargetAddr(addr)
+                                : isHuaweiHvsCandidate(device);
+                        if (hvsEnabled && audio && isTarget) {
+                            if (hvsTargetAddr == null) rememberHvsTarget(device, "hid_guard");
                             log("stage=hvs_hid_guard event=skip_phone_connect addr="
-                                    + device.getAddress() + " name=" + device.getName());
+                                    + addr + " name=" + safeDeviceName(device));
                             return Boolean.FALSE;
                         }
                         return chain.proceed();
@@ -1589,6 +1736,8 @@ public final class L2hcFeature implements CodecFeature {
             hvsEnabled = restored.getBoolean(PREF_HVS_ENABLED, false);
             hvsMode = restored.getInt(PREF_HVS_MODE, 2);
             if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
+            hvsTargetAddr = normalizeAddr(restored.getString(PREF_HVS_TARGET_ADDR, null));
+            hvsTargetConnected = false;
             hvsWearManual = restored.getBoolean(PREF_HVS_WEAR_MANUAL, false);
             hvsWearMode = hvsWearManual
                     ? HvsRoomMapper.clampWearingMode(
@@ -1627,7 +1776,17 @@ public final class L2hcFeature implements CodecFeature {
             log("stage=smart_audio event=restored quality_pref=" + smartQualityPreferred
                     + " hvs_enabled=" + hvsEnabled + " hvs_mode=" + hvsMode
                     + " hvs_user_room=" + hvsUserRoom + " hvs_room=" + hvsRoom
-                    + " hvs_wear=" + hvsWearMode + " wear_manual=" + hvsWearManual);
+                    + " hvs_wear=" + hvsWearMode + " wear_manual=" + hvsWearManual
+                    + " hvs_target=" + hvsTargetAddr);
+        }
+        BluetoothDevice activeOnRestore = activeDeviceOrNull(host);
+        if (activeOnRestore != null && isHuaweiHvsCandidate(activeOnRestore)
+                && hvsTargetAddr == null) {
+            rememberHvsTarget(activeOnRestore, "restore_active");
+        }
+        if (activeOnRestore != null && isHvsTargetAddr(activeOnRestore.getAddress())) {
+            hvsTargetConnected = true;
+            L2hcMbbSpatial.get().onDeviceConnected(hvsTargetAddr);
         }
 
         IntentFilter filter = new IntentFilter();
@@ -1677,17 +1836,7 @@ public final class L2hcFeature implements CodecFeature {
                 if (HuaweiSmartAudioBridge.ACTION_HIECHO_SCENE.equals(action)) {
                     int scene = intent.getIntExtra(
                             HuaweiSmartAudioBridge.EXTRA_HIECHO_SCENE, 0);
-                    BluetoothDevice active = null;
-                    try {
-                        active = host.activeDevice();
-                    } catch (Throwable ignored) {
-                    }
-                    String addr = active != null ? active.getAddress() : null;
-                    byte[] raw = macToRawAddress(addr);
-                    boolean ok = raw != null
-                            && L2hcNative.nativeSendHiechoAudioScene(raw, scene);
-                    log("stage=hvs_control event=hiecho_scene scene=" + scene
-                            + " ok=" + ok + " addr=" + addr);
+                    sendHiechoScene(host, scene, "smart_audio");
                     return;
                 }
                 if (HuaweiSmartAudioBridge.ACTION_QUERY.equals(action)) {
