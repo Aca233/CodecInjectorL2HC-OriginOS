@@ -1,7 +1,6 @@
 // 作者：极昼D
 // 华为高清空间音频 HVS 1.5 薄封装实现。
 #include "hvs_stage.h"
-#include "hvs_jni_bridge.h"
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -82,7 +81,6 @@ size_t g_reverb_len = 0;
 alignas(8) uint8_t g_config[kBlobSize];
 bool g_ready = false;
 bool g_enabled = false;
-bool g_stream_active = false;
 bool g_prefilled = false;
 int g_mode = 2;
 int g_room = 0;
@@ -107,19 +105,6 @@ void* alloc_aligned(size_t size) {
 }
 
 bool sibling_path(const char* name, char* out, size_t capacity) {
-    Dl_info info{};
-    if (!dladdr(reinterpret_cast<void*>(&process_24bit), &info) || !info.dli_fname) return false;
-    const char* slash = strrchr(info.dli_fname, '/');
-    if (!slash) return false;
-    const size_t dir = static_cast<size_t>(slash - info.dli_fname) + 1;
-    const size_t n = strlen(name);
-    if (dir + n + 1 > capacity) return false;
-    memcpy(out, info.dli_fname, dir);
-    memcpy(out + dir, name, n + 1);
-    return true;
-}
-
-bool sibling_dir(const char* name, char* out, size_t capacity) {
     Dl_info info{};
     if (!dladdr(reinterpret_cast<void*>(&process_24bit), &info) || !info.dli_fname) return false;
     const char* slash = strrchr(info.dli_fname, '/');
@@ -180,7 +165,6 @@ bool load_library_locked() {
     if (sibling_path("libaudio_hvs_1_5.so", sibling, sizeof(sibling))) {
         candidates[count++] = sibling;
     }
-    candidates[count++] = "/data/local/tmp/libaudio_hvs_1_5.so";
 
     for (int i = 0; i < count; ++i) {
         void* handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
@@ -224,9 +208,8 @@ bool read_asset_locked(const char* name, uint8_t** out, size_t* out_len) {
     char sibling[512];
     int count = 0;
     dirs[count++] = "/data/misc/bluetooth/hvs";
-    if (sibling_dir("hvs", sibling, sizeof(sibling))) dirs[count++] = sibling;
+    if (sibling_path("hvs", sibling, sizeof(sibling))) dirs[count++] = sibling;
     dirs[count++] = "/data/misc/bluetooth";
-    dirs[count++] = "/data/local/tmp/hvs";
 
     for (int i = 0; i < count; ++i) {
         const int n = snprintf(path, sizeof(path), "%s/%s", dirs[i], name);
@@ -495,32 +478,14 @@ void set_quaternion(float w, float x, float y, float z) {
 }
 
 void begin_stream(uint32_t sample_rate) {
-    bool notify = false;
-    {
-        std::lock_guard<std::mutex> lock(g_lock);
-        (void)sample_rate;
-        reset_stream_locked();
-        // 编码器 init 每次都会先 cleanup；只有真正从停止进入播放时才通知开始，
-        // 避免 cleanup→begin 的同一次 init 被当成一次 stop+start 而吞掉 2B58 归零。
-        if (!g_stream_active) {
-            g_stream_active = true;
-            notify = true;
-        }
-    }
-    if (notify) notify_hvs_stream_state(true);
+    std::lock_guard<std::mutex> lock(g_lock);
+    (void)sample_rate;
+    reset_stream_locked();
 }
 
 void end_stream() {
-    bool notify = false;
-    {
-        std::lock_guard<std::mutex> lock(g_lock);
-        reset_stream_locked();
-        if (g_stream_active) {
-            g_stream_active = false;
-            notify = true;
-        }
-    }
-    if (notify) notify_hvs_stream_state(false);
+    std::lock_guard<std::mutex> lock(g_lock);
+    reset_stream_locked();
 }
 
 bool recenter() {

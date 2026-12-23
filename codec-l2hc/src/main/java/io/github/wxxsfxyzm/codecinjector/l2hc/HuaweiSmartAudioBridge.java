@@ -1342,22 +1342,6 @@ public final class HuaweiSmartAudioBridge {
         int major = 6;
         int minor = 0;
         try {
-            Context app = ActivityThread.currentApplication();
-            if (app != null) {
-                String override = Settings.Global.getString(app.getContentResolver(),
-                        "codecinjector_hvs_os");
-                if (override != null && !override.trim().isEmpty()) {
-                    String[] parts = override.trim().split("\\.");
-                    major = Integer.parseInt(parts[0]);
-                    if (parts.length > 1 && !parts[1].isEmpty()) {
-                        minor = Integer.parseInt(parts[1]);
-                    }
-                    return new int[]{major & 0xFF, minor & 0xFF};
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
             Class<?> props = Class.forName("android.os.SystemProperties");
             Method get = props.getMethod("get", String.class, String.class);
             String value = String.valueOf(get.invoke(null, "hw_sc.build.platform.version", ""));

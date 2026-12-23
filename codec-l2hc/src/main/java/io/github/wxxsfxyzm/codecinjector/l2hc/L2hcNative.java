@@ -66,13 +66,4 @@ final class L2hcNative {
 
     /** 重新初始化 HVS 算法内部姿态状态，暂停后重新 Follow 时归零（极昼D）。 */
     static native boolean nativeHvsRecenter();
-
-    /**
-     * native HVS 会话（L2HC 编码流）启停回调（极昼D）。
-     * 由 hvs::begin_stream/end_stream 经 JNI 调用，只做状态记录和后台派发，
-     * 不阻塞编码线程；2B58 归零条件对齐官方 SpatialAudioApi.J0。
-     */
-    static void onNativeHvsStreamState(boolean active) {
-        L2hcMbbSpatial.get().onNativeHvsEncoderState(active);
-    }
 }

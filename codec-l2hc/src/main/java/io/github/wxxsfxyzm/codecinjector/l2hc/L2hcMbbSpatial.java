@@ -119,9 +119,7 @@ public final class L2hcMbbSpatial {
     // 由 SmartAudio 桥接通过该通道代理 IMU 指令与四元数回传（极昼D）。
     private volatile long smartAudioOwnerUntil;
     private volatile boolean smartAudioSppReady;
-    private volatile boolean includeOsVersionTlv = true;
-    private volatile int osMajorOverride = -1;
-    private volatile int osMinorOverride = -1;
+    private static final boolean includeOsVersionTlv = true;
 
     private volatile ExecutorService probeExecutor;
 
@@ -205,11 +203,6 @@ public final class L2hcMbbSpatial {
         }
     }
 
-    /** native 编码器 init/cleanup 回调：仅记录；播放起停由帧活性看门狗判定。 */
-    public void onNativeHvsEncoderState(boolean active) {
-        log("event=hvs_encoder_stream state=" + (active ? "start" : "stop")
-                + " stream=" + (hvsStreamActive ? 1 : 0));
-    }
 
     private void startPlaybackActivityWatch() {
         if (playbackWatchStarted) return;
@@ -360,26 +353,6 @@ public final class L2hcMbbSpatial {
         syncTracking(null);
     }
 
-    /** 配置 2B A7 是否追加 OS 版本 TLV；major/minor 为 null 时使用系统属性（无则 0.0）。 */
-    public void setA7Config(boolean enabled, Integer major, Integer minor) {
-        includeOsVersionTlv = enabled;
-        osMajorOverride = major != null ? (major & 0xFF) : -1;
-        osMinorOverride = minor != null ? (minor & 0xFF) : -1;
-        int[] v = resolvedOsVersion();
-        log("event=a7_config tlv=" + (enabled ? 1 : 0) + " major=" + v[0] + " minor=" + v[1]
-                + " override=" + (osMajorOverride >= 0 || osMinorOverride >= 0 ? 1 : 0));
-        // 若当前已有 SPP 会话，立刻用新格式再同步一次状态，便于真机对比抓包。
-        Session s = activeSession;
-        if (s != null) {
-            try {
-                s.write(L2hcMbbProtocol.spatialStatusSync(currentSpatialState(),
-                        includeOsVersionTlv, v[0], v[1]));
-                log("event=a7_resync sent tlv=" + (includeOsVersionTlv ? 1 : 0));
-            } catch (Throwable t) {
-                log("event=a7_resync_error err=" + t);
-            }
-        }
-    }
 
     public void onDeviceConnected(String mac) {
         if (mac == null || mac.trim().isEmpty()) return;
@@ -801,13 +774,6 @@ public final class L2hcMbbSpatial {
     // ---------------- OS 版本与 MAC ----------------
 
     private int[] resolvedOsVersion() {
-        int major;
-        int minor;
-        if (osMajorOverride >= 0 || osMinorOverride >= 0) {
-            major = osMajorOverride >= 0 ? osMajorOverride : 0;
-            minor = osMinorOverride >= 0 ? osMinorOverride : 0;
-            return new int[]{major, minor};
-        }
         int[] best = new int[]{0, 0};
         for (String key : new String[]{"hw_sc.build.platform.version", "ro.huawei.build.display.id"}) {
             String value = systemProperty(key);

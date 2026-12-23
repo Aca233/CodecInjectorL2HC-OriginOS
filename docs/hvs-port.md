@@ -119,7 +119,7 @@ Set-Location G:\DB\CodecInjector
 
 1. 推送 HVS 资产（需要 adb root）：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File G:\DB\CodecInjector\push-hvs-assets.ps1
+   powershell -ExecutionPolicy Bypass -File G:\DB\CodecInjector\scripts\push-hvs-assets.ps1
    ```
    脚本会整理 25 个 `room_XX.bin`、HRTF、reverb、`libaudio_hvs_1_5.so` 到 `/data/misc/bluetooth/` 并 `chown bluetooth:bluetooth`、`restorecon`。
 

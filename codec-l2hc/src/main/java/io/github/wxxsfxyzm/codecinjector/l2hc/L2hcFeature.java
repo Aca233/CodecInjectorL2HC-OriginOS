@@ -1062,11 +1062,7 @@ public final class L2hcFeature implements CodecFeature {
     //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_QUAT --ef w 1 --ef x 0 --ef y 0 --ef z 0
     //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TRACKING_ON
     //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TRACKING_OFF
-    //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_A7_VERSION --ez enabled true --ei major 4 --ei minor 2
-    //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.INDHVS_QUERY_ABILITY
-    //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.INDHVS_QUERY_STATUS
     //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.INDHVS_SET_MODE --ei mode 2
-    //   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.INDHVS_SET_ROOM --ei room 0
     // 以上全部可追加 --es mac AA:BB:CC:DD:EE:FF --es uuid <SPP UUID> 覆盖自动选择。
     private static final String HVS_ACTION_PREFIX = "io.github.wxxsfxyzm.codecinjector.action.";
     private static final String HVS_ON = HVS_ACTION_PREFIX + "HVS_ON";
@@ -1077,31 +1073,9 @@ public final class L2hcFeature implements CodecFeature {
     private static final String HVS_QUAT = HVS_ACTION_PREFIX + "HVS_QUAT";
     private static final String HVS_TRACKING_ON = HVS_ACTION_PREFIX + "HVS_TRACKING_ON";
     private static final String HVS_TRACKING_OFF = HVS_ACTION_PREFIX + "HVS_TRACKING_OFF";
-    private static final String HVS_A7_VERSION = HVS_ACTION_PREFIX + "HVS_A7_VERSION";
     private static final String HVS_RECONNECT_TEST = HVS_ACTION_PREFIX + "HVS_RECONNECT_TEST";
     private static final String HVS_MBB_STATUS = HVS_ACTION_PREFIX + "HVS_MBB_STATUS";
-    private static final String HVS_UUID_PROBE = HVS_ACTION_PREFIX + "HVS_UUID_PROBE";
-    private static final String HVS_BLE_PROBE = HVS_ACTION_PREFIX + "HVS_BLE_PROBE";
-    private static final String INDHVS_QUERY_ABILITY = HVS_ACTION_PREFIX + "INDHVS_QUERY_ABILITY";
-    private static final String INDHVS_QUERY_STATUS = HVS_ACTION_PREFIX + "INDHVS_QUERY_STATUS";
     private static final String INDHVS_SET_MODE = HVS_ACTION_PREFIX + "INDHVS_SET_MODE";
-    private static final String INDHVS_SET_ROOM = HVS_ACTION_PREFIX + "INDHVS_SET_ROOM";
-
-    private static byte[] a5Wrap(byte[] payload) {
-        byte[] out = new byte[payload.length + 5];
-        out[0] = (byte) 0xA5;
-        out[1] = (byte) ((payload.length >> 8) & 0xFF);
-        out[2] = (byte) (payload.length & 0xFF);
-        System.arraycopy(payload, 0, out, 3, payload.length);
-        int crc = 0;
-        for (int i = 0; i < 3 + payload.length; i++) {
-            crc ^= (out[i] & 0xFF);
-            for (int b = 0; b < 8; b++) crc = ((crc & 1) != 0) ? ((crc >>> 1) ^ 0xA001) : (crc >>> 1);
-        }
-        out[3 + payload.length] = (byte) ((crc >> 8) & 0xFF);
-        out[4 + payload.length] = (byte) (crc & 0xFF);
-        return out;
-    }
 
     private static byte[] macToRawAddress(String mac) {
         if (mac == null) return null;
@@ -1147,15 +1121,6 @@ public final class L2hcFeature implements CodecFeature {
             log("stage=hvs_control event=hiecho_scene_error scene=" + scene
                     + " reason=" + reason + " error=" + error);
         }
-    }
-
-    private static byte[] parseHexBytes(String s) {
-        if (s == null) return null;
-        s = s.replace(" ", "").replace("\n", "").replace("\r", "");
-        if ((s.length() & 1) != 0) return null;
-        byte[] out = new byte[s.length() / 2];
-        for (int i = 0; i < out.length; i++) out[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
-        return out;
     }
 
     private static void registerHvsControls(BluetoothHost host) {
@@ -1229,15 +1194,9 @@ public final class L2hcFeature implements CodecFeature {
         filter.addAction(HVS_QUAT);
         filter.addAction(HVS_TRACKING_ON);
         filter.addAction(HVS_TRACKING_OFF);
-        filter.addAction(HVS_A7_VERSION);
         filter.addAction(HVS_RECONNECT_TEST);
         filter.addAction(HVS_MBB_STATUS);
-        filter.addAction(HVS_UUID_PROBE);
-        filter.addAction(HVS_BLE_PROBE);
-        filter.addAction(INDHVS_QUERY_ABILITY);
-        filter.addAction(INDHVS_QUERY_STATUS);
         filter.addAction(INDHVS_SET_MODE);
-        filter.addAction(INDHVS_SET_ROOM);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
@@ -1316,141 +1275,11 @@ public final class L2hcFeature implements CodecFeature {
                     } catch (Throwable error) {
                         log("stage=hvs_control event=repair_test_error=" + error);
                     }
-                } else if (HVS_A7_VERSION.equals(action)) {
-                    boolean enabled = !intent.hasExtra("enabled")
-                            || intent.getBooleanExtra("enabled", true);
-                    Integer major = intent.hasExtra("major")
-                            ? intent.getIntExtra("major", 0) : null;
-                    Integer minor = intent.hasExtra("minor")
-                            ? intent.getIntExtra("minor", 0) : null;
-                    mbb.setA7Config(enabled, major, minor);
                 } else if (HVS_MBB_STATUS.equals(action)) {
                     log("stage=mbb_status " + mbb.statusLine());
                     log("stage=config hvs_enabled=" + hvsEnabled + " hvs_mode=" + hvsMode
                             + " user_room=" + hvsUserRoom + " room_index=" + hvsRoom
                             + " wear=" + hvsWearMode + " wear_name=" + HvsRoomMapper.wearingName(hvsWearMode));
-                } else if (HVS_BLE_PROBE.equals(action)) {
-                    String activeMac = null;
-                    try {
-                        BluetoothDevice ad = host.activeDevice();
-                        if (ad != null) activeMac = ad.getAddress();
-                    } catch (Throwable ignored) {
-                    }
-                    final String probeMac = mac != null && !mac.isEmpty() ? mac : activeMac;
-                    final boolean bleScanFirst = intent.getBooleanExtra("scan", false);
-                    final int bleHoldMs = intent.getIntExtra("hold_ms", 20000);
-                    log("stage=ble_probe event=dispatch mac=" + probeMac + " scan=" + bleScanFirst);
-                    if (bleScanFirst) {
-                        HvsBleProbe.probeWithScan(ctx, probeMac,
-                                intent.getBooleanExtra("notify", true),
-                                intent.getStringExtra("hex"),
-                                intent.getStringExtra("char_uuid"),
-                                bleHoldMs);
-                    } else {
-                        HvsBleProbe.start(ctx, probeMac,
-                                intent.getBooleanExtra("notify", true),
-                                intent.getStringExtra("hex"),
-                                intent.getStringExtra("char_uuid"),
-                                bleHoldMs);
-                    }
-                } else if (HVS_UUID_PROBE.equals(action)) {
-                    String activeMac = null;
-                    try {
-                        BluetoothDevice ad = host.activeDevice();
-                        if (ad != null) activeMac = ad.getAddress();
-                    } catch (Throwable ignored) {
-                    }
-                    final String probeMac = mac != null && !mac.isEmpty() ? mac : activeMac;
-                    final String probeUuid = uuid != null && !uuid.isEmpty() ? uuid
-                            : "00101020-4c42-0065-636e-614465747942";
-                    final String connUuid = intent.getStringExtra("connect_uuid") != null
-                            ? intent.getStringExtra("connect_uuid") : probeUuid;
-                    final int holdMs = intent.getIntExtra("hold_ms", 15000);
-                    final boolean listenOnly = intent.getBooleanExtra("listen", false);
-                    log("stage=uuid_probe event=start mac=" + probeMac + " uuid=" + probeUuid
-                            + " hold_ms=" + holdMs + " listen=" + listenOnly);
-                    new Thread(() -> {
-                        android.bluetooth.BluetoothSocket sock = null;
-                        try {
-                            BluetoothDevice dev = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
-                                    .getRemoteDevice(probeMac);
-                            if (connUuid != null && connUuid.startsWith("channel:")) {
-                                int ch = Integer.parseInt(connUuid.substring(8));
-                                java.lang.reflect.Method mk = dev.getClass().getMethod(
-                                        "createRfcommSocket", int.class);
-                                mk.setAccessible(true);
-                                sock = (android.bluetooth.BluetoothSocket) mk.invoke(dev, ch);
-                                log("stage=uuid_probe event=connecting channel=" + ch);
-                            } else {
-                                java.lang.reflect.Method mk = dev.getClass().getMethod(
-                                        "createRfcommSocketToServiceRecord", java.util.UUID.class);
-                                mk.setAccessible(true);
-                                sock = (android.bluetooth.BluetoothSocket) mk.invoke(dev,
-                                        java.util.UUID.fromString(connUuid));
-                                log("stage=uuid_probe event=connecting uuid=" + connUuid);
-                            }
-                            sock.connect();
-                            log("stage=uuid_probe event=connected uuid=" + connUuid);
-                            java.io.OutputStream out = sock.getOutputStream();
-                            java.io.InputStream in = sock.getInputStream();
-                            boolean a5Mode = intent.getBooleanExtra("a5", false);
-                            String hexExtra = intent.getStringExtra("hex");
-                            byte[] custom = parseHexBytes(hexExtra);
-                            if (listenOnly) {
-                                log("stage=uuid_probe event=listen_only");
-                            } else if (custom != null) {
-                                out.write(custom); out.flush();
-                                log("stage=uuid_probe event=tx hex=" + L2hcMbbProtocol.hex(custom));
-                            } else {
-                                byte[] query5a = L2hcMbbProtocol.buildFrame(L2hcMbbProtocol.CMD_SPATIAL_QUERY,
-                                        new byte[]{0x01, 0x00});
-                                byte[] a7 = L2hcMbbProtocol.spatialStatusSync(1, true, 6, 0);
-                                byte[] on = L2hcMbbProtocol.imuReport(true);
-                                if (a5Mode) {
-                                    query5a = a5Wrap(java.util.Arrays.copyOfRange(query5a, 4, query5a.length - 2));
-                                    a7 = a5Wrap(java.util.Arrays.copyOfRange(a7, 4, a7.length - 2));
-                                    on = a5Wrap(java.util.Arrays.copyOfRange(on, 4, on.length - 2));
-                                    log("stage=uuid_probe event=a5_mode");
-                                }
-                                out.write(query5a); out.flush();
-                                log("stage=uuid_probe event=tx frame=" + L2hcMbbProtocol.hex(query5a));
-                                Thread.sleep(300);
-                                out.write(a7); out.flush();
-                                log("stage=uuid_probe event=tx frame=" + L2hcMbbProtocol.hex(a7));
-                                Thread.sleep(300);
-                                out.write(on); out.flush();
-                                log("stage=uuid_probe event=tx frame=" + L2hcMbbProtocol.hex(on));
-                            }
-                            long end = System.currentTimeMillis() + holdMs;
-                            byte[] buf = new byte[512];
-                            int total = 0;
-                            while (System.currentTimeMillis() < end) {
-                                int avail = in.available();
-                                if (avail > 0) {
-                                    int n = in.read(buf, 0, Math.min(buf.length, avail));
-                                    if (n <= 0) break;
-                                    total += n;
-                                    byte[] chunk = java.util.Arrays.copyOf(buf, n);
-                                    log("stage=uuid_probe event=rx n=" + n + " total=" + total
-                                            + " raw=" + L2hcMbbProtocol.hex(chunk));
-                                } else {
-                                    Thread.sleep(50);
-                                }
-                            }
-                            log("stage=uuid_probe event=eof total=" + total);
-                        } catch (Throwable error) {
-                            log("stage=uuid_probe event=error " + error);
-                        } finally {
-                            if (sock != null) try { sock.close(); } catch (Throwable ignored) {}
-                            log("stage=uuid_probe event=closed");
-                        }
-                    }, "hvs-uuid-probe").start();
-                } else if (INDHVS_QUERY_ABILITY.equals(action)) {
-                    mbb.probe(L2hcMbbProtocol.independentAbilityQuery(),
-                            "indhvs_query_ability", mac, uuid);
-                } else if (INDHVS_QUERY_STATUS.equals(action)) {
-                    mbb.probe(L2hcMbbProtocol.independentStatusQuery(),
-                            "indhvs_query_status", mac, uuid);
                 } else if (INDHVS_SET_MODE.equals(action)) {
                     int mode = intent.getIntExtra("mode", 2);
                     if (mode < 0 || mode > 2) {
@@ -1458,14 +1287,6 @@ public final class L2hcFeature implements CodecFeature {
                     } else {
                         mbb.probe(L2hcMbbProtocol.independentSetMode(mode),
                                 "indhvs_set_mode_" + mode, mac, uuid);
-                    }
-                } else if (INDHVS_SET_ROOM.equals(action)) {
-                    int room = intent.getIntExtra("room", 0);
-                    if (room < 0 || room > 3) {
-                        log("stage=mbb_control event=invalid_indhvs_room room=" + room);
-                    } else {
-                        mbb.probe(L2hcMbbProtocol.independentSetRoom(room),
-                                "indhvs_set_room_" + room, mac, uuid);
                     }
                 }
                 log("stage=hvs_control action=" + action
