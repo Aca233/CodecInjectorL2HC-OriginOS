@@ -160,6 +160,16 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
       偏移（R2 收紧后仍存在），Android 16 支持需单独处理。
 - [ ] 本机无 host `clang++`，`scripts/host-tests.sh` 跑不了（装 clang 或适配 NDK 交叉编译）。
 
+## space 分支待办（HVS / L2HC）
+
+- [ ] **平滑 L2HC 发包节拍，消除“每几秒断一下”**（2026-12-23，真机 btsnoop 证据）
+  - 现象：HVS 开启并播放时，耳机每隔几秒出现一次瞬间断音；蓝牙未断连、无 A2DP suspend/start，RTP sequence 连续无丢包。
+  - 证据（`G:\DB\CodecInjector\.cache\test-runs\btsnoop_latest.log`）：A2DP 3433 包 / 34.3s，平均 100.03 包/s；发送间隔 p50=10ms、p90=10.9ms、**p99=22.5ms、max=46.5ms**；>15ms 共 141 次，>25ms 共 21 次。HCI 呈“空 30~46ms → 连续 3~6ms 补发数帧”的节奏，与 `l2hc_interface.cpp` 的 monotonic pacing catch-up（单次回调最多补 4 帧）及 `pacing` 日志 `catchup_frames` 持续增长一致；`Number Of Completed Packets` 事件随补发包到达，不是 AudioFlinger 周期性 underrun（仅 15:08:50、15:12:18 随网易云 192k 轨道重建出现）。
+  - 根因：Android 17 A2DP enqueue 回调约 92Hz 且有 19ms 空档；当前 pacer 只保证平均 100 帧/秒，但补帧形成突发包 + 之后 20~46ms 空档，HVS 低延迟模式（Hiecho scene 17）下耳机 jitter buffer 被抽空。
+  - 方向：把编码/发送与抖动回调解耦，改为小队列平滑发送（例如 2 帧 lookahead / 独立 10ms 发送节拍），避免单次回调突发补帧；保留现有 100ms 长停顿重锚定保护。需单变量改动并真机抓 btsnoop 对比 p99/max 间隔与听感。
+  - 验收：btsnoop 中 A2DP 发送间隔 >25ms 基本归零（或显著降低），RTP sequence 连续；用户听感无周期性瞬断；HVS 开关、跟随/固定模式、暂停/恢复与 48k 保持不回归。
+
+---
 ---
 
 ## PR review 原文与核对
