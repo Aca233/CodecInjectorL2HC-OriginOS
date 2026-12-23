@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
 import io.github.libxposed.api.XposedInterface;
@@ -57,7 +58,14 @@ public final class HuaweiSmartAudioBridge {
     // SmartAudio 进程存活心跳（附带其 SPP 数据通道是否就绪）与代理转发的 IMU 四元数（极昼D）。
     public static final String ACTION_SPP_HEARTBEAT = ACTION_PREFIX + "SMART_AUDIO_SPP_HEARTBEAT";
     public static final String ACTION_IMU = ACTION_PREFIX + "SMART_AUDIO_IMU";
+    // 蓝牙进程通知 SmartAudio 桥接：L2HC 编码流（HVS 会话）开始/停止（极昼D）。
+    public static final String ACTION_HVS_STREAM = ACTION_PREFIX + "SMART_AUDIO_HVS_STREAM";
+    // SmartAudio 桥接通知蓝牙进程：发送 Hiecho AudioMgmt 场景（17=空间低延迟，0=恢复）（极昼D）。
+    public static final String ACTION_HIECHO_SCENE = ACTION_PREFIX + "HIECHO_AUDIO_SCENE";
+    public static final String EXTRA_HIECHO_SCENE = "hiecho_scene";
+    public static final String ACTION_HVS_RECENTER = ACTION_PREFIX + "HVS_RECENTER";
     public static final String EXTRA_SPP_READY = "spp_ready";
+    public static final String EXTRA_HVS_STREAM_ACTIVE = "hvs_stream_active";
     public static final String EXTRA_IMU_W = "imu_w";
     public static final String EXTRA_IMU_X = "imu_x";
     public static final String EXTRA_IMU_Y = "imu_y";
@@ -79,6 +87,12 @@ public final class HuaweiSmartAudioBridge {
     private static volatile boolean qualityPreferred = true;
     private static volatile int spatialMode;   // 0=OFF, 1=FOLLOW, 2=FIXED
     private static volatile int spatialRoom;
+    // 部分耳机开启独立空间音频时会与 L2HC 互斥并回落到 AAC；
+    // 本 ROM 上 AAC→L2HC 原地重配置失败时，可能把 A2DP 移出音频策略、造成扬声器出声。
+    // 因此在开启高清空间音频（或调整模式/声场）时，需要额外关闭耳机侧独立空间音频开关。
+    private static volatile boolean pendingIndependentOff;
+    private static int confirmedSpatialMode = -1;
+    private static int confirmedSpatialRoom = -1;
     private static volatile Context appContext;
     private static volatile Handler mainHandler;
     private static volatile boolean receiverRegistered;
@@ -110,6 +124,38 @@ public final class HuaweiSmartAudioBridge {
     private static long sppLastStateAt;
     private static volatile int sppLastState = -1;
     private static volatile boolean sppHeartbeatStarted;
+    // ---- 官方 HVS effect 启停与 2B58 归零对齐（极昼D） ----
+    // SpatialAudioApi.J0：effect start 时距上次 stop >=1900ms 或 imuMode!=1 才发
+    // 2B58 01 01 01 重新居中；effect stop 记录 lastStopTime，600ms 去抖后仍停止才发 00。
+    private static final long HVS_RECENTER_GAP_MS = 1900L;
+    private static final long HVS_STOP_DEBOUNCE_MS = 600L;
+    private static volatile boolean hvsStreamActive;
+    private static volatile long hvsLastStopElapsed;
+    private static volatile int hvsImuMode; // 1=follow IMU 上报中；其它=停止/未启动
+    private static volatile long hvsStopDebounceGen;
+    private static volatile long hvsLastStreamAttemptAt;
+    // 最近一次通知蓝牙进程的 Hiecho 场景；-1 表示 SPP 断开后需要重新同步。
+    private static volatile int hiechoScene = -1;
+
+    // 对齐官方 EarSensorManager：2B58 Follow 发出后等 2B58 响应 ACK，3.2s 未确认重试，
+    // 最多重试 3 次；只有 ACK result==0 才置 imuMode=1（极昼D）。
+    private static final long IMU_ACK_TIMEOUT_MS = 3200L;
+    private static final int IMU_MAX_RETRIES = 3;
+    private static volatile boolean imuFollowPending;
+    private static volatile boolean imuStopPending;
+    private static volatile int imuRetryCount;
+    private static volatile long imuRetryGen;
+
+    // 对齐官方 HwAdapterServiceEx.setLowLatencyMode：2B58 Follow 成功后，Hiecho
+    // AudioMgmt 场景切到 17（GAME）以启用耳机侧低延迟空间渲染；退出时恢复 0（极昼D）。
+    private static void notifyHiechoScene(int scene, String reason) {
+        int normalized = scene == 17 ? 17 : 0;
+        if (hiechoScene == normalized) return;
+        hiechoScene = normalized;
+        send(new Intent(ACTION_HIECHO_SCENE).putExtra(EXTRA_HIECHO_SCENE, normalized));
+        log("stage=smart_audio_spatial event=hiecho_scene scene=" + normalized
+                + " reason=" + reason);
+    }
 
     private static void log(String message) {
         Log.w(TAG, message);
@@ -910,6 +956,13 @@ public final class HuaweiSmartAudioBridge {
                 synchronized (sppSyncLock) {
                     sppLastSyncSig = Long.MIN_VALUE;
                 }
+                hvsImuMode = 0;
+                imuFollowPending = false;
+                imuStopPending = false;
+                imuRetryCount = 0;
+                imuRetryGen++;
+                // SPP 断链后耳机侧场景会复位；本地缓存清掉，重连并重新 Follow 时强制再发 17。
+                hiechoScene = -1;
                 log("stage=smart_audio_spp event=not_ready state=" + state);
             }
             sendHeartbeat();
@@ -936,6 +989,7 @@ public final class HuaweiSmartAudioBridge {
                 sendHeartbeat();
                 maybeRetrySpp();
                 scheduleSppSync("heartbeat");
+                maybeRetryHvsImu("heartbeat");
                 Handler h = mainHandler;
                 if (h != null) h.postDelayed(this, 1000L);
             }
@@ -974,6 +1028,167 @@ public final class HuaweiSmartAudioBridge {
         }
     }
 
+    private static synchronized void handleHvsStreamState(boolean active, String reason) {
+        if (active == hvsStreamActive) return;
+        long now = SystemClock.elapsedRealtime();
+        if (active) {
+            hvsStreamActive = true;
+            hvsStopDebounceGen++;
+            long sinceStop = hvsLastStopElapsed == 0 ? -1 : now - hvsLastStopElapsed;
+            log("stage=smart_audio_spatial event=hvs_stream_start reason=" + reason
+                    + " mode=" + spatialMode + " imu_mode=" + hvsImuMode
+                    + " since_stop_ms=" + sinceStop);
+            if (spatialMode != 1) return;
+            if (sinceStop < 0 || sinceStop >= HVS_RECENTER_GAP_MS || hvsImuMode != 1) {
+                scheduleImuState(true, "hvs_stream_start");
+            } else {
+                log("stage=smart_audio_spatial event=hvs_stream_recenter_skip since_stop_ms="
+                        + sinceStop + " imu_mode=" + hvsImuMode);
+            }
+            return;
+        }
+        hvsStreamActive = false;
+        hvsLastStopElapsed = now;
+        final long gen = ++hvsStopDebounceGen;
+        log("stage=smart_audio_spatial event=hvs_stream_stop reason=" + reason
+                + " mode=" + spatialMode + " imu_mode=" + hvsImuMode);
+        Handler h = mainHandler;
+        if (h != null) {
+            h.postDelayed(() -> {
+                if (hvsStreamActive || gen != hvsStopDebounceGen) {
+                    log("stage=smart_audio_spatial event=hvs_stream_stop_debounced gen=" + gen);
+                    return;
+                }
+                // 对齐官方 SpatialAudioApi：暂停不发送物理 2B58 00，也不把 imuMode 清 0。
+                // 恢复时由 since_stop>=1900ms 条件决定是否重发 Follow 归零；短暂停保持原声场锚点。
+                log("stage=smart_audio_spatial event=hvs_stream_virtual_off reason=" + reason
+                        + " imu_mode=" + hvsImuMode);
+            }, HVS_STOP_DEBOUNCE_MS);
+        } else {
+            log("stage=smart_audio_spatial event=hvs_stream_virtual_off reason=" + reason
+                    + " imu_mode=" + hvsImuMode);
+        }
+    }
+
+    private static void scheduleImuState(boolean on, String reason) {
+        if (!sppReady) {
+            log("stage=smart_audio_spp event=imu_stream_pending on=" + (on ? 1 : 0)
+                    + " reason=" + reason + " spp_ready=0");
+            return;
+        }
+        ensureSppExecutor();
+        ExecutorService ex = sppExecutor;
+        if (ex == null) return;
+        try {
+            ex.execute(() -> sendImuState(on, reason));
+        } catch (Throwable error) {
+            log("stage=smart_audio_spp event=imu_stream_submit_error error=" + error);
+        }
+    }
+
+    private static void sendImuState(boolean on, String reason) {
+        if (on) {
+            if (!hvsStreamActive) {
+                log("stage=smart_audio_spp event=imu_stream_skip on=1 reason=" + reason
+                        + " stream=0");
+                return;
+            }
+            doSendImuFollow(reason, true);
+        } else {
+            if (hvsStreamActive) {
+                log("stage=smart_audio_spp event=imu_stream_skip on=0 reason=" + reason
+                        + " stream=1");
+                return;
+            }
+            doSendImuStop(reason);
+        }
+    }
+
+    /** 发送 2B 58 01 01 01 Follow；真正置 imuMode=1 要等响应 result==0（极昼D）。 */
+    private static void doSendImuFollow(String reason, boolean newSequence) {
+        Object manager = sppManager;
+        Method sendMethod = sppSendMethod;
+        if (!sppReady || manager == null || sendMethod == null) {
+            log("stage=smart_audio_spp event=imu_stream_pending on=1 reason=" + reason);
+            return;
+        }
+        boolean ok = invokeSppSend(manager, sendMethod, L2hcMbbProtocol.imuReport(true));
+        if (ok) {
+            imuFollowPending = true;
+            imuStopPending = false;
+            // 官方 m00.b.d.onSuccess：收到 result==0 才 m() 置 imuMode=1；发送成功先保持待确认。
+            hvsImuMode = 0;
+            if (newSequence) imuRetryCount = 0;
+            scheduleImuRetry(reason);
+        }
+        log("stage=smart_audio_spp event=imu_stream_cmd on=1 ok=" + ok
+                + " reason=" + reason + " imu_mode=" + hvsImuMode
+                + " pending=" + (imuFollowPending ? 1 : 0)
+                + " retry=" + imuRetryCount);
+    }
+
+    /** 发送 2B 58 01 01 00 停止 IMU 上报，取消 Follow 重试（极昼D）。 */
+    private static void doSendImuStop(String reason) {
+        imuFollowPending = false;
+        imuStopPending = true;
+        hvsImuMode = 0;
+        imuRetryCount = 0;
+        imuRetryGen++;
+        Object manager = sppManager;
+        Method sendMethod = sppSendMethod;
+        boolean ok = false;
+        if (sppReady && manager != null && sendMethod != null) {
+            ok = invokeSppSend(manager, sendMethod, L2hcMbbProtocol.imuReport(false));
+        }
+        if (ok) notifyHiechoScene(0, reason);
+        log("stage=smart_audio_spp event=imu_stream_cmd on=0 ok=" + ok
+                + " reason=" + reason + " imu_mode=" + hvsImuMode);
+    }
+
+    private static void scheduleImuRetry(String reason) {
+        final long gen = ++imuRetryGen;
+        Handler h = mainHandler;
+        if (h == null) return;
+        h.postDelayed(() -> onImuRetryTimeout(gen, reason), IMU_ACK_TIMEOUT_MS);
+    }
+
+    private static void onImuRetryTimeout(long gen, String reason) {
+        if (gen != imuRetryGen) return;
+        if (!sppReady || spatialMode != 1 || !hvsStreamActive) return;
+        if (hvsImuMode == 1 || !imuFollowPending) return;
+        if (imuRetryCount >= IMU_MAX_RETRIES) {
+            imuFollowPending = false;
+            log("stage=smart_audio_spp event=imu_follow_retry_exhausted reason=" + reason
+                    + " retries=" + imuRetryCount);
+            return;
+        }
+        imuRetryCount++;
+        log("stage=smart_audio_spp event=imu_follow_retry count=" + imuRetryCount
+                + " reason=" + reason);
+        ensureSppExecutor();
+        ExecutorService ex = sppExecutor;
+        if (ex == null) return;
+        try {
+            ex.execute(() -> doSendImuFollow("retry_" + reason, false));
+        } catch (Throwable error) {
+            log("stage=smart_audio_spp event=imu_retry_submit_error error=" + error);
+        }
+    }
+
+    private static void maybeRetryHvsImu(String reason) {
+        if (!sppReady || spatialMode != 1) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - hvsLastStreamAttemptAt < 1500L) return;
+        if (hvsStreamActive) {
+            // 只在 IMU 尚未成功开启时重试；已进入 3.2s ACK 重试链时交给官方语义定时器。
+            if (hvsImuMode == 1 || imuFollowPending) return;
+            hvsLastStreamAttemptAt = now;
+            scheduleImuState(true, "retry_" + reason);
+        }
+        // 停止命令只走 stream_stop 的 600ms 去抖路径；heartbeat 不再周期重发 2B58，
+        // 避免暂停期间每两秒重复发送 stop/导致日志与耳机状态抖动。
+    }
+
     private static void scheduleSppSync(String reason) {
         if (!sppReady) return;
         ensureSppExecutor();
@@ -986,10 +1201,22 @@ public final class HuaweiSmartAudioBridge {
         }
     }
 
+    private static void sendPendingIndependentOff(Object manager, Method sendMethod, String reason) {
+        if (!pendingIndependentOff) return;
+        pendingIndependentOff = false;
+        if (spatialMode <= 0) return;
+        byte[] off = L2hcMbbProtocol.independentSetMode(0);
+        boolean ok = invokeSppSend(manager, sendMethod, off);
+        log("stage=smart_audio_spp event=indhvs_force_off reason=" + reason
+                + " ok=" + ok + " frame=" + L2hcMbbProtocol.hex(off));
+    }
+
     private static void syncSppMbbState(String reason) {
         Object manager = sppManager;
         Method sendMethod = sppSendMethod;
         if (!sppReady || manager == null || sendMethod == null) return;
+        // 独立空间音频关闭帧是一次性的，放在 sig 去重之前，房间变化（sig 不变）也能发出去。
+        sendPendingIndependentOff(manager, sendMethod, reason);
         int mode = clamp(spatialMode, 0, 2);
         long sig = (sppConnectionEpoch << 8) ^ (long) mode;
         synchronized (sppSyncLock) {
@@ -997,7 +1224,17 @@ public final class HuaweiSmartAudioBridge {
         }
         try {
             boolean ok;
+            boolean forceFollow = "wear_both".equals(reason);
             if (mode == 1) {
+                // 官方 wearStatusChange 双耳佩戴后必须重新走 A7/5A 握手并重发 Follow；
+                // 不能因为之前的 hvsImuMode=1 跳过，否则重启蓝牙后耳机 IMU 可能一直不恢复（极昼D）。
+                if (forceFollow) {
+                    hvsImuMode = 0;
+                    imuFollowPending = false;
+                    imuRetryCount = 0;
+                    imuRetryGen++;
+                    log("stage=smart_audio_spp event=imu_wear_force_reset reason=" + reason);
+                }
                 // 与蓝牙进程 MBB 的 16 版帧保持一致：2B A7 + OS TLV，然后 2B 58 开 IMU。
                 int[] osVer = resolveHarmonyVersion();
                 byte[] query5a = L2hcMbbProtocol.buildFrame(L2hcMbbProtocol.CMD_SPATIAL_QUERY,
@@ -1010,7 +1247,7 @@ public final class HuaweiSmartAudioBridge {
                 ok = ok0 && ok1;
                 if (ok) {
                     log("stage=smart_audio_spp event=spatial_handshake mode=1 epoch="
-                            + onEpoch + " reason=" + reason + " delay_imu_ms=800");
+                            + onEpoch + " reason=" + reason + " os=" + osVer[0] + "." + osVer[1] + " delay_imu_ms=800");
                     Handler h = mainHandler;
                     if (h != null) {
                         h.postDelayed(() -> {
@@ -1020,16 +1257,29 @@ public final class HuaweiSmartAudioBridge {
                                         + " spatial=" + spatialMode);
                                 return;
                             }
+                            if (!hvsStreamActive) {
+                                log("stage=smart_audio_spp event=imu_proxy_on_skipped reason=stream_inactive");
+                                return;
+                            }
+                            if (hvsImuMode == 1 && !forceFollow && !imuFollowPending) {
+                                log("stage=smart_audio_spp event=imu_proxy_on_skipped reason=already_on");
+                                return;
+                            }
                             ensureSppExecutor();
                             ExecutorService e = sppExecutor;
                             if (e == null) return;
                             e.execute(() -> {
-                                Object m = sppManager;
-                                Method s = sppSendMethod;
-                                if (m == null || s == null) return;
-                                boolean ok2 = invokeSppSend(m, s, on);
+                                if (!sppReady || spatialMode != 1
+                                        || sppConnectionEpoch != onEpoch) return;
+                                if (hvsImuMode == 1 && !forceFollow && !imuFollowPending) {
+                                    log("stage=smart_audio_spp event=imu_proxy_on_skipped reason=already_on");
+                                    return;
+                                }
+                                doSendImuFollow("imu_proxy_on:" + reason, true);
                                 log("stage=smart_audio_spp event=imu_proxy_on mode=1 epoch="
-                                        + onEpoch + " reason=" + reason + " imu_ok=" + ok2);
+                                        + onEpoch + " reason=" + reason
+                                        + " imu_mode=" + hvsImuMode
+                                        + " pending=" + (imuFollowPending ? 1 : 0));
                             });
                         }, 800L);
                     }
@@ -1044,9 +1294,18 @@ public final class HuaweiSmartAudioBridge {
                 boolean ok1 = invokeSppSend(manager, sendMethod, off);
                 boolean ok2 = invokeSppSend(manager, sendMethod, a7);
                 ok = ok1 && ok2;
+                if (ok1) {
+                    imuFollowPending = false;
+                    imuStopPending = true;
+                    imuRetryCount = 0;
+                    imuRetryGen++;
+                    hvsImuMode = 0;
+                    notifyHiechoScene(0, reason);
+                }
                 if (ok) {
                     log("stage=smart_audio_spp event=imu_proxy_off mode=" + mode
-                            + " epoch=" + sppConnectionEpoch + " reason=" + reason);
+                            + " epoch=" + sppConnectionEpoch + " reason=" + reason
+                            + " imu_mode=" + hvsImuMode);
                 } else {
                     log("stage=smart_audio_spp event=send_failed phase=off off_ok=" + ok1
                             + " a7_ok=" + ok2);
@@ -1065,6 +1324,22 @@ public final class HuaweiSmartAudioBridge {
     private static int[] resolveHarmonyVersion() {
         int major = 6;
         int minor = 0;
+        try {
+            Context app = ActivityThread.currentApplication();
+            if (app != null) {
+                String override = Settings.Global.getString(app.getContentResolver(),
+                        "codecinjector_hvs_os");
+                if (override != null && !override.trim().isEmpty()) {
+                    String[] parts = override.trim().split("\\.");
+                    major = Integer.parseInt(parts[0]);
+                    if (parts.length > 1 && !parts[1].isEmpty()) {
+                        minor = Integer.parseInt(parts[1]);
+                    }
+                    return new int[]{major & 0xFF, minor & 0xFF};
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             Class<?> props = Class.forName("android.os.SystemProperties");
             Method get = props.getMethod("get", String.class, String.class);
@@ -1128,7 +1403,29 @@ public final class HuaweiSmartAudioBridge {
         if (state == null) return;
         log("stage=smart_audio_spp event=wear left_worn=" + (state.leftWorn ? 1 : 0)
                 + " right_worn=" + (state.rightWorn ? 1 : 0) + " mode=" + spatialMode);
-        if (!state.bothWorn() || spatialMode != 1) return;
+        if (!state.bothWorn()) {
+            // 对齐官方 SpatialAudioApi.q.b：非双耳佩戴时 bVarD.l(false) -> 发物理 2B58 00，
+            // 并把 imuMode 清 0；否则重新戴上后可能因旧缓存跳过 Follow（极昼D）。
+            if (spatialMode == 1 && (hvsImuMode == 1 || imuFollowPending)) {
+                log("stage=smart_audio_spatial event=wear_lost_stop");
+                ensureSppExecutor();
+                ExecutorService ex = sppExecutor;
+                if (ex != null) {
+                    try {
+                        ex.execute(() -> doSendImuStop("wear_lost"));
+                    } catch (Throwable error) {
+                        log("stage=smart_audio_spp event=wear_stop_submit_error error=" + error);
+                    }
+                }
+            } else {
+                hvsImuMode = 0;
+                imuFollowPending = false;
+                imuRetryCount = 0;
+                imuRetryGen++;
+            }
+            return;
+        }
+        if (spatialMode != 1) return;
         long now = System.currentTimeMillis();
         synchronized (sppSyncLock) {
             if (now - sppWearResendAt < 1200) return;
@@ -1273,6 +1570,38 @@ public final class HuaweiSmartAudioBridge {
                 && command == L2hcMbbProtocol.CMD_IMU_REPORT) {
             log("stage=smart_audio_spp event=rx cmd=58 crc=" + (crcOk ? 1 : 0)
                     + " raw=" + L2hcMbbProtocol.hex(frame));
+            // 2B 58 响应：02=响应，byte8=result。官方 m00.b.d 只有 result==0 才置 imuMode=1；
+            // Follow 成功后通知蓝牙进程重置 HVS 算法状态（极昼D）。
+            if (crcOk && frame.length >= 9 && (frame[6] & 0xFF) == 0x02) {
+                int imuResult = frame[8] & 0xFF;
+                if (imuResult == 0) {
+                    if (imuStopPending && !imuFollowPending) {
+                        imuStopPending = false;
+                        log("stage=smart_audio_spatial event=imu_stop_ack ok=1");
+                    } else {
+                        boolean wasPending = imuFollowPending;
+                        imuFollowPending = false;
+                        imuStopPending = false;
+                        imuRetryCount = 0;
+                        imuRetryGen++;
+                        hvsImuMode = 1;
+                        log("stage=smart_audio_spatial event=imu_follow_ack ok=1 pending="
+                                + (wasPending ? 1 : 0));
+                        if (spatialMode == 1) {
+                            notifyHiechoScene(17, "imu_follow_ack");
+                            send(new Intent(ACTION_HVS_RECENTER));
+                        }
+                    }
+                } else if (imuResult == 2) {
+                    imuFollowPending = false;
+                    imuStopPending = false;
+                    imuRetryCount = 0;
+                    imuRetryGen++;
+                    log("stage=smart_audio_spatial event=imu_cmd_abort result=2");
+                } else {
+                    log("stage=smart_audio_spatial event=imu_cmd_nack result=" + imuResult);
+                }
+            }
         } else if (command != 0xAC) {
             log("stage=smart_audio_spp event=rx_other cmd=" + Integer.toHexString(command)
                     + " crc=" + (crcOk ? 1 : 0) + " raw=" + L2hcMbbProtocol.hex(frame));
@@ -1281,7 +1610,16 @@ public final class HuaweiSmartAudioBridge {
 
     private static void onUserSpatialMode(int mode) {
         if (mode < 0 || mode > 2) return;
+        int previousMode = spatialMode;
+        if (mode == 0) {
+            pendingIndependentOff = false;
+        } else if (mode != previousMode) {
+            pendingIndependentOff = true;
+        }
         spatialMode = mode;
+        confirmedSpatialMode = mode;
+        confirmedSpatialRoom = spatialRoom;
+        if (mode != 1) notifyHiechoScene(0, "user_mode");
         Context context = currentContext();
         if (context != null) prefs(context).edit().putInt(KEY_SPATIAL_MODE, mode).apply();
         send(new Intent(ACTION_SPATIAL_SET).putExtra(EXTRA_SPATIAL_MODE, mode));
@@ -1292,7 +1630,11 @@ public final class HuaweiSmartAudioBridge {
         // SmartAudio 的四个声场模式：0=默认(FIDELITY)，1=听书(BOOK)，2=影院(MOVIE)，3=音乐厅(MUSIC)。
         // 这里只上传用户模式；佩戴分组与最终 room_00..24 索引由蓝牙进程的 HvsRoomMapper 统一换算。
         if (room < 0 || room > 4) return;
+        if (spatialMode > 0 && room != spatialRoom) {
+            pendingIndependentOff = true;
+        }
         spatialRoom = room;
+        confirmedSpatialRoom = room;
         Context context = currentContext();
         if (context != null) prefs(context).edit().putInt(KEY_SPATIAL_ROOM, room).apply();
         send(new Intent(ACTION_ROOM_SET).putExtra(EXTRA_SPATIAL_ROOM, room));
@@ -1324,6 +1666,11 @@ public final class HuaweiSmartAudioBridge {
         qualityPreferred = p.getBoolean(KEY_QUALITY_PREF, true);
         spatialMode = clamp(p.getInt(KEY_SPATIAL_MODE, 0), 0, 2);
         spatialRoom = clamp(p.getInt(KEY_SPATIAL_ROOM, 0), 0, 4);
+        confirmedSpatialMode = -1;
+        confirmedSpatialRoom = -1;
+        IntentFilter stateFilter = new IntentFilter();
+        stateFilter.addAction(ACTION_STATE);
+        stateFilter.addAction(ACTION_HVS_STREAM);
         appContext.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null) return;
@@ -1333,22 +1680,44 @@ public final class HuaweiSmartAudioBridge {
                     log("stage=smart_audio event=rejected_sender=" + sender);
                     return;
                 }
+                if (ACTION_HVS_STREAM.equals(intent.getAction())) {
+                    handleHvsStreamState(
+                            intent.getBooleanExtra(EXTRA_HVS_STREAM_ACTIVE, false),
+                            "stream_event");
+                    return;
+                }
                 boolean pref = intent.getBooleanExtra(EXTRA_QUALITY_PREFERRED, qualityPreferred);
                 int mode = clamp(intent.getIntExtra(EXTRA_SPATIAL_MODE, spatialMode), 0, 2);
                 int room = clamp(intent.getIntExtra(EXTRA_SPATIAL_ROOM, spatialRoom), 0, 4);
+                boolean firstState = confirmedSpatialMode < 0;
+                boolean spatialChanged = !firstState
+                        && (confirmedSpatialMode != mode || confirmedSpatialRoom != room);
+                confirmedSpatialMode = mode;
+                confirmedSpatialRoom = room;
                 qualityPreferred = pref;
                 spatialMode = mode;
                 spatialRoom = room;
+                if (mode == 0) {
+                    pendingIndependentOff = false;
+                } else if (spatialChanged) {
+                    pendingIndependentOff = true;
+                }
                 prefs(ctx).edit()
                         .putBoolean(KEY_QUALITY_PREF, pref)
                         .putInt(KEY_SPATIAL_MODE, mode)
                         .putInt(KEY_SPATIAL_ROOM, room).apply();
                 log("stage=smart_audio event=state preferred=" + pref + " spatial=" + mode
                         + " room=" + room);
+                if (intent.hasExtra(EXTRA_HVS_STREAM_ACTIVE)) {
+                    boolean active = intent.getBooleanExtra(EXTRA_HVS_STREAM_ACTIVE, false);
+                    if (active != hvsStreamActive) {
+                        handleHvsStreamState(active, "state_sync");
+                    }
+                }
                 scheduleSppSync("state_changed");
                 refreshUi();
             }
-        }, new IntentFilter(ACTION_STATE), null, handler, Context.RECEIVER_EXPORTED);
+        }, stateFilter, null, handler, Context.RECEIVER_EXPORTED);
         ensureSppExecutor();
         startSppHeartbeat(handler);
         sendQuery();

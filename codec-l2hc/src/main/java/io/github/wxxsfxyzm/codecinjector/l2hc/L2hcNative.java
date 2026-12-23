@@ -56,4 +56,23 @@ final class L2hcNative {
     static native void nativeSetHvsRoom(int room);
     static native void nativeSetHvsQuaternion(float w, float x, float y, float z);
     static native String nativeHvsStatus();
+
+    /**
+     * 发送 Hiecho AudioMgmt 场景请求（msgid 2）：17=GAME，官方空间低延迟模式
+     * 在 2B58 Follow 成功后发送，退出时恢复 0（极昼D）。
+     * mac 是 6 字节 RawAddress（蓝牙地址逆序），需在蓝牙进程调用。
+     */
+    static native boolean nativeSendHiechoAudioScene(byte[] mac, int scene);
+
+    /** 重新初始化 HVS 算法内部姿态状态，暂停后重新 Follow 时归零（极昼D）。 */
+    static native boolean nativeHvsRecenter();
+
+    /**
+     * native HVS 会话（L2HC 编码流）启停回调（极昼D）。
+     * 由 hvs::begin_stream/end_stream 经 JNI 调用，只做状态记录和后台派发，
+     * 不阻塞编码线程；2B58 归零条件对齐官方 SpatialAudioApi.J0。
+     */
+    static void onNativeHvsStreamState(boolean active) {
+        L2hcMbbSpatial.get().onNativeHvsEncoderState(active);
+    }
 }

@@ -28,6 +28,9 @@ void set_quaternion(float w, float x, float y, float z);
 // L2HC 编码会话开始/结束：清空 FIFO，必要时延迟加载 HVS。
 void begin_stream(uint32_t sample_rate);
 void end_stream();
+// 重新初始化 HVS 算法内部状态（清掉旧姿态平滑/参考），并把四元数复位为 identity。
+// 暂停后重新 Follow（官方 >=1900ms 归零条件）时调用，避免恢复播放仍沿用暂停前声场。
+bool recenter();
 
 // 处理一个 L2HC 编码 PCM 块（packed 24-bit 立体声，本版只支持 48 kHz）。
 // 返回 true 时 out 为 HVS 输出；false 表示旁路，调用方应继续使用输入 PCM。

@@ -1,6 +1,7 @@
 // 作者：极昼D
 // 华为高清空间音频 HVS 1.5 薄封装实现。
 #include "hvs_stage.h"
+#include "hvs_jni_bridge.h"
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -81,6 +82,7 @@ size_t g_reverb_len = 0;
 alignas(8) uint8_t g_config[kBlobSize];
 bool g_ready = false;
 bool g_enabled = false;
+bool g_stream_active = false;
 bool g_prefilled = false;
 int g_mode = 2;
 int g_room = 0;
@@ -89,6 +91,7 @@ int g_warned_rate = 0;
 int g_warned_room = -2;
 int g_warned_apply = 0;
 float g_quat[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+bool g_log_quat_after_recenter = false;
 
 int32_t g_in_fifo[kFifoFrames * kChannels];
 size_t g_in_frames = 0;
@@ -484,17 +487,64 @@ void set_quaternion(float w, float x, float y, float z) {
         g_quat[0] = 1.0f;
         g_quat[1] = g_quat[2] = g_quat[3] = 0.0f;
     }
+    if (g_log_quat_after_recenter) {
+        g_log_quat_after_recenter = false;
+        HVS_LOGI("stage=hvs event=q_after_recenter w=%.4f x=%.4f y=%.4f z=%.4f",
+                 g_quat[0], g_quat[1], g_quat[2], g_quat[3]);
+    }
 }
 
 void begin_stream(uint32_t sample_rate) {
-    std::lock_guard<std::mutex> lock(g_lock);
-    (void)sample_rate;
-    reset_stream_locked();
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        (void)sample_rate;
+        reset_stream_locked();
+        // 编码器 init 每次都会先 cleanup；只有真正从停止进入播放时才通知开始，
+        // 避免 cleanup→begin 的同一次 init 被当成一次 stop+start 而吞掉 2B58 归零。
+        if (!g_stream_active) {
+            g_stream_active = true;
+            notify = true;
+        }
+    }
+    if (notify) notify_hvs_stream_state(true);
 }
 
 void end_stream() {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        reset_stream_locked();
+        if (g_stream_active) {
+            g_stream_active = false;
+            notify = true;
+        }
+    }
+    if (notify) notify_hvs_stream_state(false);
+}
+
+bool recenter() {
     std::lock_guard<std::mutex> lock(g_lock);
+    g_quat[0] = 1.0f;
+    g_quat[1] = g_quat[2] = g_quat[3] = 0.0f;
     reset_stream_locked();
+    g_log_quat_after_recenter = true;
+    if (!g_ready || !g_state || !g_scratch) {
+        HVS_LOGI("stage=hvs event=recenter ready=0");
+        return true;
+    }
+    const int ir = g_init(g_state, g_scratch);
+    if (ir != 0) {
+        HVS_LOGW("stage=hvs event=recenter_init_failed rc=%d", ir);
+        return false;
+    }
+    g_loaded_room = -1;
+    g_multich_offset = 0;
+    g_multich_search_done = false;
+    const bool room_ok = ensure_room_locked();
+    restore_upmix_window_tables_locked();
+    HVS_LOGI("stage=hvs event=recenter ready=1 room=%d room_ok=%d", g_room, room_ok ? 1 : 0);
+    return room_ok;
 }
 
 bool process_24bit(const uint8_t* in, uint8_t* out, size_t frames, uint32_t sample_rate) {

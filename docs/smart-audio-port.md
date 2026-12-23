@@ -217,3 +217,7 @@ SmartAudio 2.0.7.321 中“独立空间音频”不是另一个单独开关，�
 - 真机验证：FD9A 是 iConnect TrustPair SPP（耳机连接后主动发 `5A 00 03 00 01 06 3E BD`，但不响应 2B 5A/A7/58，也不会发 2B 59）；FDEE 是 Nearby CloseRange 信标 UUID（无 SDP RFCOMM 记录）；BLE GATT 直连 147 超时。
 - 反编译 Mate80P 固件：iConnect 数据依赖 `com.huawei.nearby.NearbyProvider`（HwNearby.apk + HwDDMP.apk + nearbysdk.jar），Nearby BR 通过动态 RFCOMM port（`createRfcommSocket(int)`）建立，而非 UUID SPP。
 - 详细分析、真机日志与下一步选项见 `docs/hvs-port.md` 章节“2026-12-22 09:10 复盘：FD9A 是 iConnect TrustPair SPP、FDEE 是 CloseRange 信标；HVS 59 通道仍未打通（极昼D）”。
+
+## 2026-12-22 12:05 补充：59 的真实通道是 HID Interrupt（PSM 0x0013），模块已加 HID 报告 hook（极昼D）
+- btsnoop 证实 2B59 走耳机主动建立的 HID Interrupt L2CAP 通道（CID 0x5E，payload A1 + 2B 59 ...，report id 0x2B 未在 HID 描述符中声明），并非 SPP 1101 或 Nearby/iConnect；A2DP 停流时 2B59 同步停止（所有 59 帧距 A2DP 包 ≤21.7ms），所以之前无音乐测试收不到 59。
+- 已在蓝牙进程加 native inline hook ta_hh_co_data（_Z14bta_hh_co_datahPht，来自 .gnu_debugdata）直接解析 2B59 并调用 l2hc::hvs::set_quaternion；实现见 codec-l2hc/src/main/cpp/hvs_hid_hook.cpp，构建已通过，APK sha256 3113f929fca4ba84eeec56e95b20a05d9f9320475c7db2f2cb2454ed8b6d06a4，真机待安装/验证。

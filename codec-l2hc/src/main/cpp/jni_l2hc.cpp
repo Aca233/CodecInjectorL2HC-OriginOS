@@ -1,13 +1,71 @@
 // 作者：LostMyMind
 #include <jni.h>
+#include <android/log.h>
 #include <stdio.h>
+#include <mutex>
 
 #include "hvs_stage.h"
+#include "hvs_jni_bridge.h"
 #include "l2c_echo_hook.h"
 #include "l2hc_codec_state.h"
 #include "l2hc_interface.h"
 #include "port_api.h"
 
+// ---- HVS 流启停 native -> Java 回调（极昼D） ----
+namespace {
+JavaVM* g_hvs_vm = nullptr;
+jclass g_hvs_native_class = nullptr;
+jmethodID g_hvs_stream_method = nullptr;
+std::mutex g_hvs_cb_lock;
+
+void ensure_hvs_callback(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(g_hvs_cb_lock);
+    if (g_hvs_stream_method != nullptr) return;
+    if (g_hvs_vm == nullptr) env->GetJavaVM(&g_hvs_vm);
+    if (g_hvs_native_class == nullptr && clazz != nullptr) {
+        g_hvs_native_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    }
+    if (g_hvs_native_class == nullptr) return;
+    jmethodID method = env->GetStaticMethodID(
+            g_hvs_native_class, "onNativeHvsStreamState", "(Z)V");
+    if (method != nullptr) {
+        g_hvs_stream_method = method;
+    } else {
+        env->ExceptionClear();
+    }
+}
+}  // namespace
+
+void l2hc::notify_hvs_stream_state(bool active) {
+    JavaVM* vm = nullptr;
+    jclass cls = nullptr;
+    jmethodID method = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_hvs_cb_lock);
+        vm = g_hvs_vm;
+        cls = g_hvs_native_class;
+        method = g_hvs_stream_method;
+    }
+    if (vm == nullptr || cls == nullptr || method == nullptr) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint rc = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (rc == JNI_EDETACHED) {
+        if (vm->AttachCurrentThreadAsDaemon(&env, nullptr) != JNI_OK) {
+            return;
+        }
+        attached = true;
+    } else if (rc != JNI_OK) {
+        return;
+    }
+    env->CallStaticVoidMethod(cls, method, active ? JNI_TRUE : JNI_FALSE);
+    if (env->ExceptionCheck()) {
+        __android_log_print(ANDROID_LOG_WARN, "CodecInjector",
+                            "stage=hvs event=stream_callback_exception");
+        env->ExceptionClear();
+    }
+    if (attached) vm->DetachCurrentThread();
+}
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetQualityMode(JNIEnv*, jclass,
                                                                             jint mode) {
@@ -84,14 +142,16 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeMsSinceLastFrame(JN
 
 // ---- 高清空间音频 HVS 1.5 调试/控制接口（极昼D） ----
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
-Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsEnabled(JNIEnv*, jclass,
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsEnabled(JNIEnv* env, jclass clazz,
                                                                            jboolean enabled) {
+    ensure_hvs_callback(env, clazz);
     l2hc::hvs::set_enabled(enabled == JNI_TRUE);
 }
 
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
-Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsMode(JNIEnv*, jclass,
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsMode(JNIEnv* env, jclass clazz,
                                                                         jint mode) {
+    ensure_hvs_callback(env, clazz);
     l2hc::hvs::set_mode(mode);
 }
 
@@ -103,7 +163,8 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsRoom(JNIEnv*,
 
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsQuaternion(
-        JNIEnv*, jclass, jfloat w, jfloat x, jfloat y, jfloat z) {
+        JNIEnv* env, jclass clazz, jfloat w, jfloat x, jfloat y, jfloat z) {
+    ensure_hvs_callback(env, clazz);
     l2hc::hvs::set_quaternion(w, x, y, z);
 }
 
@@ -113,4 +174,23 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsStatus(JNIEnv* e
     snprintf(buf, sizeof(buf), "enabled=%d mode=%d room=%d",
              l2hc::hvs::enabled() ? 1 : 0, l2hc::hvs::mode(), l2hc::hvs::room());
     return env->NewStringUTF(buf);
+}
+
+// 暂停后重新 Follow 时调用：重置 HVS 算法内部姿态状态（极昼D）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jboolean JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsRecenter(JNIEnv*, jclass) {
+    return l2hc::hvs::recenter() ? JNI_TRUE : JNI_FALSE;
+}
+
+// 发送 Hiecho AudioMgmt 场景请求（msgid 2）。官方空间低延迟模式在 2B58 Follow
+// 成功后发 17（GAME），退出时恢复 0；必须由蓝牙进程调用，才能复用 l2c echo 通道。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jboolean JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSendHiechoAudioScene(
+        JNIEnv* env, jclass, jbyteArray mac, jint scene) {
+    if (!mac || env->GetArrayLength(mac) != 6) return JNI_FALSE;
+    jbyte raw[6];
+    env->GetByteArrayRegion(mac, 0, 6, raw);
+    const bool ok = l2hc::echo::send_audio_scene(
+            reinterpret_cast<const uint8_t*>(raw), static_cast<uint8_t>(scene));
+    return ok ? JNI_TRUE : JNI_FALSE;
 }

@@ -3,6 +3,7 @@ package io.github.wxxsfxyzm.codecinjector.l2hc;
 
 import android.Manifest;
 import android.app.BroadcastOptions;
+import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothDevice;
@@ -13,6 +14,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.util.Log;
+import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import io.github.libxposed.api.XposedInterface;
@@ -191,6 +193,7 @@ public final class L2hcFeature implements CodecFeature {
         registerHvsControls(host);
         registerQuality(host);
         registerSmartAudioBridge(host);
+        registerHvsHidGuard(host);
         // 最小改动：每次连接确定性地选中 L2HC。ROM 通常会自己选它（优先级最高），
         // 但 Echo1 时序可能抖动，导致对方只提供 AAC（selectable= AAC）。
         // auto_select 是安全兜底：只在 L2HC 已在 selectable 列表里时才动作，
@@ -1068,6 +1071,21 @@ public final class L2hcFeature implements CodecFeature {
         return out;
     }
 
+    private static byte[] macToRawAddress(String mac) {
+        if (mac == null) return null;
+        String[] parts = mac.trim().split(":");
+        if (parts.length != 6) return null;
+        byte[] out = new byte[6];
+        try {
+            for (int i = 0; i < 6; i++) {
+                out[5 - i] = (byte) Integer.parseInt(parts[i], 16);
+            }
+            return out;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static byte[] parseHexBytes(String s) {
         if (s == null) return null;
         s = s.replace(" ", "").replace("\n", "").replace("\r", "");
@@ -1378,6 +1396,7 @@ public final class L2hcFeature implements CodecFeature {
         }
         boolean enable = requestedMode != 0;
         boolean wasEnabled = hvsEnabled;
+        int oldMode = hvsMode;
         if (enable) hvsMode = requestedMode;
         if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
         hvsEnabled = enable;
@@ -1389,6 +1408,10 @@ public final class L2hcFeature implements CodecFeature {
         }
         L2hcNative.nativeSetHvsEnabled(hvsEnabled);
         L2hcNative.nativeSetHvsMode(hvsMode);
+        if (enable && (!wasEnabled || hvsMode != oldMode)) {
+            // 开启或调整高清空间音频状态时，顺手关闭耳机侧独立空间音频，避免占用 L2HC/回落 AAC。
+            L2hcMbbSpatial.get().requestIndependentOff(wasEnabled ? "mode_change" : "enable");
+        }
         L2hcMbbSpatial.get().updateHvsState(hvsEnabled, hvsMode);
         persistHvsEnabledMode();
         log("stage=smart_audio_spatial event=applied enabled=" + hvsEnabled
@@ -1416,6 +1439,7 @@ public final class L2hcFeature implements CodecFeature {
     private static void applySmartAudioRoom(Context ctx, int userRoom) {
         int normalized = HvsRoomMapper.normalizeUserRoom(userRoom);
         int mapped = HvsRoomMapper.mapRoomIndex(normalized, hvsWearMode);
+        int previousUserRoom = hvsUserRoom;
         hvsUserRoom = normalized;
         SharedPreferences current = prefs;
         if (current != null) {
@@ -1423,6 +1447,9 @@ public final class L2hcFeature implements CodecFeature {
                     .putInt(PREF_HVS_USER_ROOM, hvsUserRoom)
                     .putInt(PREF_HVS_WEAR_MODE, hvsWearMode)
                     .apply();
+        }
+        if (hvsEnabled && normalized != previousUserRoom) {
+            L2hcMbbSpatial.get().requestIndependentOff("room_change");
         }
         applyHvsRoom(ctx, mapped);
         log("stage=hvs_room event=smart_mapped user_room=" + normalized
@@ -1469,10 +1496,62 @@ public final class L2hcFeature implements CodecFeature {
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_ENABLED, hvsEnabled)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_MODE, hvsEnabled ? hvsMode : 0)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_MODE, hvsMode)
-                    .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, hvsUserRoom);
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, hvsUserRoom)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_STREAM_ACTIVE,
+                            L2hcMbbSpatial.get().isHvsStreamActive());
             ctx.sendBroadcast(state, null, options.toBundle());
         } catch (Throwable error) {
             log("stage=smart_audio event=state_send_error error=" + error);
+        }
+    }
+
+    /**
+     * 蓝牙重启后 HyperOS 的 PhonePolicy / HID Host 会抢先用手机侧发起 HID 连接，
+     * FreeClip 2 在这种时序下接受 interrupt 通道后 5ms 又自己用 L2CAP Disconnect
+     * Request 关掉，随后按 2B59 上报的头追彻底失效；而由耳机自身发起 HID 时一切正常
+     * （btsnoop 2026-12-23 10:17 vs 10:22）。这里在 HVS 开启时拦截手机侧对音频设备的
+     * connect(BluetoothDevice)，让 FreeClip 2 走耳机主动发起 HID 的路径；入站连接走
+     * native 回调，不经过此方法，不受影响（极昼D）。
+     */
+    private static void registerHvsHidGuard(final BluetoothHost host) {
+        try {
+            Class<?> cls = Class.forName("com.android.bluetooth.hid.HidHostService",
+                    false, host.classLoader);
+            Method connect = null;
+            for (Method candidate : cls.getDeclaredMethods()) {
+                if (!candidate.getName().equals("connect")) continue;
+                Class<?>[] params = candidate.getParameterTypes();
+                if (params.length == 1 && params[0] == BluetoothDevice.class) {
+                    connect = candidate;
+                    break;
+                }
+            }
+            if (connect == null) {
+                log("stage=hvs_hid_guard event=method_missing");
+                return;
+            }
+            final Method target = connect;
+            host.xposed.hook(target).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
+                        boolean audio = false;
+                        try {
+                            BluetoothClass clazz = device != null ? device.getBluetoothClass() : null;
+                            audio = clazz != null
+                                    && clazz.getMajorDeviceClass()
+                                    == BluetoothClass.Device.Major.AUDIO_VIDEO;
+                        } catch (Throwable ignored) {
+                        }
+                        if (hvsEnabled && audio) {
+                            log("stage=hvs_hid_guard event=skip_phone_connect addr="
+                                    + device.getAddress() + " name=" + device.getName());
+                            return Boolean.FALSE;
+                        }
+                        return chain.proceed();
+                    });
+            log("stage=hvs_hid_guard installed=1");
+        } catch (Throwable error) {
+            log("stage=hvs_hid_guard event=install_error error=" + error);
         }
     }
 
@@ -1530,6 +1609,8 @@ public final class L2hcFeature implements CodecFeature {
         filter.addAction(HuaweiSmartAudioBridge.ACTION_ROOM_SET);
         filter.addAction(HuaweiSmartAudioBridge.ACTION_SPP_HEARTBEAT);
         filter.addAction(HuaweiSmartAudioBridge.ACTION_IMU);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_HIECHO_SCENE);
+        filter.addAction(HuaweiSmartAudioBridge.ACTION_HVS_RECENTER);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null) return;
@@ -1558,6 +1639,27 @@ public final class L2hcFeature implements CodecFeature {
                         log("stage=mbb event=rx_imu_proxy n=" + imuProxyCount
                                 + " hvs_q=" + w + "," + x + "," + y + "," + z);
                     }
+                    return;
+                }
+                if (HuaweiSmartAudioBridge.ACTION_HVS_RECENTER.equals(action)) {
+                    boolean reset = L2hcNative.nativeHvsRecenter();
+                    log("stage=hvs_control event=hvs_recenter_ack reset=" + (reset ? 1 : 0));
+                    return;
+                }
+                if (HuaweiSmartAudioBridge.ACTION_HIECHO_SCENE.equals(action)) {
+                    int scene = intent.getIntExtra(
+                            HuaweiSmartAudioBridge.EXTRA_HIECHO_SCENE, 0);
+                    BluetoothDevice active = null;
+                    try {
+                        active = host.activeDevice();
+                    } catch (Throwable ignored) {
+                    }
+                    String addr = active != null ? active.getAddress() : null;
+                    byte[] raw = macToRawAddress(addr);
+                    boolean ok = raw != null
+                            && L2hcNative.nativeSendHiechoAudioScene(raw, scene);
+                    log("stage=hvs_control event=hiecho_scene scene=" + scene
+                            + " ok=" + ok + " addr=" + addr);
                     return;
                 }
                 if (HuaweiSmartAudioBridge.ACTION_QUERY.equals(action)) {

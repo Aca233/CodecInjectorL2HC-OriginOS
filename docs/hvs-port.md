@@ -340,3 +340,90 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 
 ### 当前 APK
 - `app/build/outputs/apk/debug/app-debug.apk`，9,079,129 B，sha256 `ec886236ec2978891cce627958bd061c9ad899b072576795d26c455af248c0cf`（含裸 59 解析、BLE scan、UUID listen-only；已安装到 ed35afed）。
+
+## 2026-12-22 12:05 关键突破：2B59 IMU 走 HID 中断通道（PSM 0x0013），已在蓝牙进程加 HID 报告 hook（极昼D）
+
+### 抓包定位（btsnoop）
+- 2B59 不在 SPP 1101 (RFCOMM) 上，而在 ACL handle 2、L2CAP CID 0x005E 上；payload 为 A1（HIDP DATA 头）+ 裸 2B 59 01 04 <order:4 LE> 02 10 <quat:16 LE>（共 24+2 字节 HID 报告）。
+- 翻 10:29/10:35 btsnoop：10:34:50.629 耳机主动发起 L2CAP CONN_REQ PSM=0x0013（HID_Interrupt，SCID 0x4064），手机回 DCID=0x005E；同时 HID Control PSM 0x0011 也建立。10:34:49.796 的 SDP 记录说明耳机标准 HID 描述符只声明了 report ID 2 (mouse) 和 3 (consumer)，**没有 0x2B**；0x2B 是未声明输入报告，Android HID Host 收下后交给 UHID，内核因描述符无此 report id 丢弃，所以 Java 层和 /dev/hidraw 都看不见，也不走 SPP。
+- 之前漏掉的原因：第一版 HCI 搜索只打印最后 30 条，2B59 都集中在前面；实际 10:35:04–10:36:15、11:24:07–11:24:09、11:30:32–11:31:54 都在 HID CID 0x5E 上，共 4,843 帧，约 36 Hz，四元数连续。
+- **2B59 只在 A2DP 播放期间上报**：逐帧时间比对，所有 2B59 帧距最近一个 A2DP 包（CID 0x6A，手机→耳机）≤21.7ms；11:31:54.188 A2DP 停流，11:31:54.208 2B59 立即停；11:37–11:42 双耳佩戴、58 ACK 成功但没有播放音乐，所以没有 59。验证时必须持续播放音乐。
+- 佩戴与 A7 OS 版本此前已排除；iConnect/Nearby 不是这条通道的必要条件：这条 HID 通道是耳机自己建立的，标准 Android HID Host 已接管（dumpsys bluetooth_manager 有 FreeClip2 HIDH connected，input event11 为鼠标/consumer 复合设备）。
+
+### 模块实现（space 分支，极昼D）
+- 新增 codec-l2hc/src/main/cpp/hvs_hid_hook.h/.cpp：在蓝牙进程 codec bind 时按修饰名 _Z14bta_hh_co_datahPht 从 libbluetooth_jni.so 的 .gnu_debugdata 解析 ta_hh_co_data(unsigned char, unsigned char*, unsigned short)（当前小米库偏移 0x62fcac）并用现有 port::add_hook inline hook；在 ta_hh_data_act 把 HID 报告交给 UHID 前先看到 2B 59 ...。
+- 解析逻辑与 Java L2hcMbbProtocol.parseImuReport 一致：TLV1 type=1 len=4 读 int32 order；TLV2 type=2 len=16 读 4 个 LE float；order==-1 丢弃；映射 HVS {w,x,y,z}={f0,f2,-f3,-f1} 后直接调用 l2hc::hvs::set_quaternion（同一 libcodecinjector.so 内），仅在 hvs::enabled() 且 mode=1 时有实际效果。
+- l2hc_codec.cpp 的 ind_encoder() 在 cho::install(stack) 后调用 hvs_hid::install(stack)；失败只打日志不致命。日志：stage=module event=hvs_hid_symbols/installed/imu/parse_failed/symbol_missing（tag CodecInjector），hvs_hid_imu 首 3 帧、之后每 360 帧一条。
+- CMakeLists.txt 加入 hvs_hid_hook.cpp。pp-debug.apk 已重新构建：sha256 3113f929fca4ba84eeec56e95b20a05d9f9320475c7db2f2cb2454ed8b6d06a4，9081673 B。手机当前离线，尚未安装到 ed35afed。
+
+### 真机验证步骤
+1. db install -r app-debug.apk，关再开蓝牙（或 su -c killall com.android.bluetooth）让新 libcodecinjector.so 加载；确认 HVS 已开启且模式=跟随（broadcast HVS_ON / HVS_MODE --ei mode 1）。
+2. 播放音乐并确认 A2DP 在播（dumpsys bluetooth_manager | grep -E 'Streaming|Current Codec'），耳机双耳佩戴；db logcat -s CodecInjector | grep hvs_hid 应看到 hvs_hid_installed 后持续 hvs_hid_imu n=...。
+3. 摇头听声场变化；如只有 hvs_hid_installed 没 hvs_hid_imu，先确认 A2DP 是否在放音乐（2B59 只在播放期间发），再抓 btsnoop 看是否有 2B 59 与 ta_hh_co_data 符号。
+## 2026-12-22 低延迟模式逆向与实现（极昼D）
+
+### 官方 setLowLatencyMode 实际做了什么
+- AAM16 `o00.c.c(mac, true/false)` 反射调用 `BluetoothDeviceAdapterEx.setLowLatencyMode(device, 1/2, "")`。
+- 华为框架 `HwAdapterServiceEx.setLowLatencyMode`：
+  1) 写 `mlowLatencySwitchStatusMap` 并调用 native `HwSetLowLatencySwitchStatusByAddr`；
+  2) `hwCorrectSpatialSoundEffectCodecInfoByAddr` 在空间效果场景下把编码配置强制为 L2HC（codecType 10）+ 48k（sampleRate 2）；
+  3) `initCurrentScene()` → native `btif_av_codec_config_change`：空间能力+低延迟同时为真时把 `app_type` 改为 3、sampleRate 字段设为 2（48k），并异步重提 L2HC 用户配置；游戏场景才走 `L2hcV2UpdateStateSwitchGameScene` 调 192k，普通音乐场景不会改码率；
+  4) Handler 3000 → `sendSceneTypeChange` → `sendAudioScene`：处于空间效果场景时覆盖为 `HIECHO_SCENE_GAME (17)`，经 `HwHiechoServiceEx.hwHiechoSendAudioScene` → native `HiechoSendScene(0x356d6c)` 发到耳机。
+- native `HwGetLowLatencySwitchStatusByAddr` 只被 `btif_av_report_source_codec_state`、`BtifHwGetCurrentSubGameSceneType`、`btif_av_codec_config_change` 读取；`HwBtuHcifSendLowLatencyStatus` 属于另一个 A2DP 游戏低延迟/控制器节能路径，不是空间低延迟必需项。
+- 结论：空间低延迟在手机侧的关键外部动作 = **保证 L2HC 48k**（模块 HVS 启动已强制）+ **Hiecho AudioMgmt 场景 17**（之前遗漏，之前也没发过任何 Hiecho msgid 2）。
+
+### 模块实现（space 分支）
+- `l2c_echo_protocol.h`：新增 `kSvcAudioScene=0x02 / kCmdAudioScene=0x01 / kMsgAudioScene=0x02`，帧形如 `3F 02 01 02 01 00 <scene> <crc16le>`（对应原生 `HiechoSendScene` 构造的 `[02 01 00 scene]`）。
+- `l2c_echo_hook` 新增 `send_audio_scene(bd, scene)`；`L2hcNative.nativeSendHiechoAudioScene(byte[6], scene)` 在蓝牙进程调用。
+- `HuaweiSmartAudioBridge`：2B58 Follow 发送成功后广播 `ACTION_HIECHO_SCENE`（17）；暂停虚拟停止、切固定/关闭、SPP 断开时恢复 0（SPP 断开同时清缓存，重连后重新发 17）。`L2hcFeature` 接收广播并按当前 active device 的 RawAddress（地址逆序）调用 native。
+- 已构建 `app/build/outputs/apk/debug/app-debug.apk`；本轮手机 `ed35afed` 离线（adb 只剩 emulator-5554），尚未安装与真机验证。真机验证看日志 `hvs_control event=hiecho_scene scene=17 ok=1`、`echo_req_sent`（svc=2, len=9）与耳机应答 `echo_rx_rsp`。
+## 2026-12-22 暂停/恢复后头部追踪原点未重置排查（极昼D）
+
+- 现象：播放中暂停再恢复，空间音频仍偏向暂停前的歪头方向，未回到正前方。
+- 官方 AAM16 对照结论：
+  - 暂停时 HVS AudioEffect 上报 stop work，仅记录 `lastStopTime` 并向耳机保持 Follow（`imuMode=1`），**不发送物理 `2B 58 00`**。
+  - 恢复时仅当 `now - lastStopTime >= 1900ms` 或 `imuMode != 1` 才重发 `2B 58 01 01 01`（Follow，重新居中）；暂停 <1900ms 官方有意保持原声场锚点。
+  - 物理 `2B 58 00` 仅在关闭空间音频/切设备/切固定模式等 K0 路径发送。
+- 模块差异：
+  1. `HuaweiSmartAudioBridge.handleHvsStreamState` 与 `L2hcMbbSpatial.handleSelfHvsStreamState` 在 600ms 虚拟停止时把 `hvsImuMode` 清 0，导致恢复时无论暂停多久都重发 Follow；暂停 600–1900ms 时耳机 IMU 尚活跃，重复 Follow 可能只回 ACK 不重置原点。
+  2. `hvs_stage.cpp::reset_stream_locked()` 只清 PCM FIFO/prefill，不清 HVS 算法内部 `g_state`（滤波器/姿态平滑/参考）与 `g_quat`；暂停/恢复又不走编码器 init/cleanup，`begin_stream/end_stream` 不调用，因此恢复后 HVS 继续沿用暂停前姿态状态。
+  3. 旧暂停路径还在 stream stop 时发 Hiecho AudioMgmt scene 0，与官方低延迟标志跨暂停保持的行为不一致。
+- 本次修复：
+  - 暂停虚拟停止不再清 `hvsImuMode`，恢复条件与官方一致（>=1900ms 或 imuMode!=1 才重发 Follow）；Hiecho scene 17 不在普通暂停时清 0。
+  - `L2hcMbbSpatial.onHvsStreamState(true)` 在满足官方归零条件（首次或 since_stop>=1900ms）时调用 `L2hcNative.nativeHvsRecenter()`。
+  - 新增 `hvs::recenter()`：重置 `g_quat` 为 identity，清 FIFO/prefill，重新 `g_init(g_state,g_scratch)` 并重新 `ensure_room_locked()` 应用 room 参数，恢复 MultiCh upmix 窗口表；同时下一次 `set_quaternion` 打一条 `stage=hvs event=q_after_recenter` 日志，用于真机确认耳机 Follow 后 2B59 四元数是否回到 identity。
+- 待真机验证：暂停 >=3s 后恢复应看到 `event=hvs_recenter reset=1`、`stage=hvs event=recenter`、首帧 `q_after_recenter` 是否接近 (1,0,0,0)；若耳机重复 Follow 不回 identity，则需在手机侧增加相对四元数参考（乘法顺序需真机姿态验证）。
+## 2026-12-23 蓝牙重启后头追失效：对齐 AAM16 重连/佩戴/ACK/重试链（极昼D）
+
+对照 AAM16 `SpatialAudioApi.q.b / J0 / I0 / N0 / c1` 与 `m00.b`（EarSensorManager），发现模块在重连与佩戴切换时漏了以下状态机，已离线修改并构建：
+
+- `HuaweiSmartAudioBridge`：
+  - 新增 `imuFollowPending / imuStopPending / imuRetryCount / imuRetryGen` 与 `IMU_ACK_TIMEOUT_MS=3200ms / IMU_MAX_RETRIES=3`。
+  - `doSendImuFollow`（2B58 01 01 01）发送成功后不再立即置 `hvsImuMode=1`，改为等待 2B58 响应 `frame[6]==0x02 && frame[8]==0` 才置 1、发 recenter、通知 Hiecho scene 17；3.2s 未收到 ACK 按官方重试，最多 3 次；result==1 继续重试，result==2 中止。
+  - 双耳佩戴 `wear_both` 强制重置 `hvsImuMode=0` 并重新走 5A/A7 握手，800ms 后强制重发 Follow，不再被 `already_on` 跳过。
+  - 非双耳佩戴时按官方 `q.b -> bVarD.l(false)` 发送物理 `2B 58 01 01 00` 并把 `hvsImuMode` 清 0；恢复双耳后再强制 Follow。
+  - 停止响应 ACK 与 Follow 响应 ACK 用 pending 标志区分；模式切到关闭时取消 pending/重试并发送 stop。
+- `hvs_hid_hook.cpp`：
+  - 无论 HVS 开关状态都统计 `2B 59` 帧，前 3 帧输出 `hvs_hid_seen`，用于区分“耳机根本没上报”与“上报但解析/order 异常”。
+  - `order == -1` 首次输出 `hvs_hid_order_abnormal`，恢复后输出 `hvs_hid_order_recovered`；有效帧仍只在 `n<=3 || n%360==0` 输出 `hvs_hid_imu`。
+- 待真机验证：重启蓝牙后应观察到 `imu_wear_force_reset`、`imu_proxy_on`、`imu_follow_ack ok=1 pending=1`、`hvs_recenter_ack reset=1` 以及 `hvs_hid_seen`/`hvs_hid_imu`；若只有 `hvs_hid_seen` 没有 `hvs_hid_imu`，看是否 `hvs_hid_order_abnormal`；若连 `hvs_hid_seen` 都没有，说明耳机侧未上报 2B59，需继续查握手/耳机状态。
+## 2026-12-23 蓝牙重启后头追失效修复：阻止手机抢发 HID + 真机验证（极昼D）
+
+### 根因（btsnoop 对照）
+- 失败会话 10:17：手机在 ACL 建链后先发起 HID Control psm=0x0011、HID Interrupt psm=0x0013；耳机 10:17:53.814 接受后，10:17:53.863106 由耳机侧主动发 L2CAP Disconnect Request 关闭 interrupt（`06 46 04 00 43 00 1f 40`，dcid=0x0043/scid=0x401f），手机只回 Disconnect Response。断开前手机在 HID 通道上没有发任何 HIDP 请求，模块也尚未发 HVS/SPP 包；HyperOS 之后保留 `HIDH_DEV_CONNECTED` 假状态且不自动重建。
+- 正常会话 10:22：由耳机侧主动发起 HID Control(psm=0x11)/Interrupt(psm=0x13) 时，手机接受后通道保持，2B59 正常上报。
+- 结论：直接触发是耳机固件在“手机主动发起 HID”时序下关闭 interrupt；模块无责，HyperOS 未自愈。
+
+### 模块修复
+- `L2hcFeature.registerHvsHidGuard` hook `com.android.bluetooth.hid.HidHostService.connect(BluetoothDevice)`：当 HVS 开启且目标为 `BluetoothClass.Device.Major.AUDIO_VIDEO` 时返回 false，阻止手机侧主动 connect；耳机入站 HID 连接不经过该 Java 方法，不受影响。
+- 日志：`stage=hvs_hid_guard installed=1`、`stage=hvs_hid_guard event=skip_phone_connect addr=... name=...`。
+
+### 真机验证（ed35afed，2026-12-23 10:50）
+- 重启蓝牙后未手动连接：`10:50:09.586` HEADSET 自动 CONNECTING，`10:50:10.679` CONNECTED，`10:50:11.142` A2DP CONNECTED。
+- `10:50:09.686` `skip_phone_connect addr=C0:E5:79:96:48:4E`；btsnoop 确认由耳机（DEV->PHONE）发起 HID Control/Interrupt，手机本地 `control_cid=0x0048, intr_cid=0x004a` 保持 CONNECTED。
+- `10:50:11.804` `hvs_stream_start mode=1`；`10:50:12.502` `imu_follow_ack ok=1`；`10:50:12.505` `hvs_recenter_ack reset=1`；`10:50:12.523` 收到 `2B59` 并输出 `hvs_hid_imu a=1`；L2HC 48k 正常。
+- 结论：重启蓝牙→自动回连→HID 保持→2B59 进 HVS 已通过链路/数据验证；实际佩戴摇头听感由用户确认（用户反馈有效果）。
+
+### 低延迟模式现状（未完成）
+- `HuaweiSmartAudioBridge` 在 Follow ACK 后请求 `hiecho_scene scene=17`，但 native `send_audio_scene` 调用 `find_lcb_by_bd()` 返回 null：日志 `echo_lcb_missing`、`echo_audio_scene a=0 b=17`、`hvs_control event=hiecho_scene scene=17 ok=false`。
+- 因此低延迟场景值 17 尚未实际发到耳机；需继续查 L2CAP Echo LCB 在握手后不可用的原因，或确认华为真机低延迟场景使用的通道。此项与 HID guard 无关。

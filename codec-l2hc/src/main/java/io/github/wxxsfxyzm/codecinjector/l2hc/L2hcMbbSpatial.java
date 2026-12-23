@@ -5,7 +5,9 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothSocket;
+import android.app.BroadcastOptions;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.os.ParcelUuid;
@@ -71,6 +73,15 @@ public final class L2hcMbbSpatial {
     private static final int IMU_MAX_RETRIES = 3;
     private static final long RECONNECT_DELAY_MS = 2500L;
     private static final int PROBE_READ_MS = 2500;
+    // 对齐官方 SpatialAudioApi.J0 / EarSensorManager：HVS effect 启动时距上次停止
+    // >=1900ms 或 imuMode!=1 才重发 2B58 Follow 让耳机以当前头姿归零；停止先去抖 600ms。
+    private static final long HVS_RECENTER_GAP_MS = 1900L;
+    private static final long HVS_STOP_DEBOUNCE_MS = 600L;
+    // L2HC 编码器 init 只发生在 A2DP 连接/重配，暂停播放不会 cleanup；
+    // 因此播放起停用 native 帧时间戳判定（与 btif_a2dp_source_audio_tx_start/stop 对齐）。
+    private static final long HVS_PLAYBACK_IDLE_MS = 300L;
+    private static final long HVS_PLAYBACK_POLL_MS = 200L;
+    private static final long HVS_START_GRACE_MS = 800L;
 
     public interface MacResolver {
         String resolveActiveMac();
@@ -91,6 +102,17 @@ public final class L2hcMbbSpatial {
     private volatile String requestedUuid;
     private volatile Thread trackThread;
     private volatile Session activeSession;
+    // 开启/调整 HVS 时排队的一次性“关闭耳机独立空间音频”请求（极昼D）。
+    private volatile boolean pendingIndependentOff;
+    // HVS 编码流（AudioEffect）状态与 2B58 归零状态（极昼D，对齐官方）。
+    private volatile Handler mainHandler;
+    private volatile ExecutorService streamExecutor;
+    private volatile boolean hvsStreamActive;
+    private volatile long hvsLastStopAt;
+    private volatile long hvsLastStreamStartAt;
+    private volatile boolean playbackWatchStarted;
+    private volatile int hvsImuMode; // 1=follow IMU 上报中；其它=停止/未启动
+    private volatile long hvsStopDebounceGen;
 
     // 16.0.11.331 的 2B A7 版本 TLV 控制；默认按 16 格式，广播可切回 15 短帧。
     // 华为智慧音频进程存活/持有 SPP 数据通道时，MBB 主动让出独占的 RFCOMM 通道，
@@ -115,6 +137,7 @@ public final class L2hcMbbSpatial {
         if (ctx == null) return;
         this.context = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         this.macResolver = resolver;
+        this.mainHandler = handler;
         if (!configured) {
             synchronized (this) {
                 if (!configured) {
@@ -123,10 +146,16 @@ public final class L2hcMbbSpatial {
                         t.setDaemon(true);
                         return t;
                     });
+                    streamExecutor = Executors.newSingleThreadExecutor(r -> {
+                        Thread t = new Thread(r, "l2hc-hvs-stream");
+                        t.setDaemon(true);
+                        return t;
+                    });
                     configured = true;
                 }
             }
         }
+        startPlaybackActivityWatch();
         log("event=configured a7_tlv=" + includeOsVersionTlv);
     }
 
@@ -134,6 +163,191 @@ public final class L2hcMbbSpatial {
         this.hvsEnabled = enabled;
         this.hvsMode = mode;
         syncTracking(null);
+    }
+
+    /**
+     * L2HC 编码流（HVS 会话）启停回调（极昼D）。
+     * 对齐官方 SpatialAudioApi：effect start 时若距上次停止 &gt;=1900ms 或 imuMode!=1
+     * 发 2B58 Follow 重设零点；effect stop 记录 lastStopTime，600ms 后仍停止才发 2B58 Stop。
+     */
+    public synchronized void onHvsStreamState(boolean active) {
+        if (active == hvsStreamActive) return;
+        long now = SystemClock.elapsedRealtime();
+        if (active) {
+            hvsStreamActive = true;
+            hvsLastStreamStartAt = now;
+            hvsStopDebounceGen++;
+            long sinceStop = hvsLastStopAt == 0 ? -1 : now - hvsLastStopAt;
+            log("event=hvs_stream_start mode=" + currentSpatialState()
+                    + " imu_mode=" + hvsImuMode
+                    + " since_stop_ms=" + sinceStop);
+            submitStreamTask(() -> broadcastSmartAudioStreamState(true));
+            submitStreamTask(() -> handleSelfHvsStreamState(true));
+        } else {
+            hvsStreamActive = false;
+            hvsLastStopAt = now;
+            final long gen = ++hvsStopDebounceGen;
+            log("event=hvs_stream_stop mode=" + currentSpatialState()
+                    + " imu_mode=" + hvsImuMode);
+            submitStreamTask(() -> broadcastSmartAudioStreamState(false));
+            Handler h = mainHandler;
+            if (h != null) {
+                h.postDelayed(() -> {
+                    if (hvsStreamActive || gen != hvsStopDebounceGen) {
+                        log("event=hvs_stream_stop_debounced gen=" + gen);
+                        return;
+                    }
+                    submitStreamTask(() -> handleSelfHvsStreamState(false));
+                }, HVS_STOP_DEBOUNCE_MS);
+            } else {
+                submitStreamTask(() -> handleSelfHvsStreamState(false));
+            }
+        }
+    }
+
+    /** native 编码器 init/cleanup 回调：仅记录；播放起停由帧活性看门狗判定。 */
+    public void onNativeHvsEncoderState(boolean active) {
+        log("event=hvs_encoder_stream state=" + (active ? "start" : "stop")
+                + " stream=" + (hvsStreamActive ? 1 : 0));
+    }
+
+    private void startPlaybackActivityWatch() {
+        if (playbackWatchStarted) return;
+        Handler h = mainHandler;
+        if (h == null) return;
+        playbackWatchStarted = true;
+        h.postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    int ms = L2hcNative.nativeMsSinceLastFrame();
+                    long now = SystemClock.elapsedRealtime();
+                    if (ms >= 0 && ms < HVS_PLAYBACK_IDLE_MS) {
+                        if (!hvsStreamActive) {
+                            log("event=hvs_playback_watch active=1 ms_since_frame=" + ms);
+                            onHvsStreamState(true);
+                        }
+                    } else if (hvsStreamActive
+                            && now - hvsLastStreamStartAt >= HVS_START_GRACE_MS) {
+                        log("event=hvs_playback_watch active=0 ms_since_frame=" + ms);
+                        onHvsStreamState(false);
+                    }
+                } catch (Throwable error) {
+                    log("event=hvs_playback_watch_error err=" + error);
+                }
+                Handler next = mainHandler;
+                if (next != null) next.postDelayed(this, HVS_PLAYBACK_POLL_MS);
+            }
+        }, HVS_PLAYBACK_POLL_MS);
+    }
+
+    public boolean isHvsStreamActive() {
+        return hvsStreamActive;
+    }
+
+    private void submitStreamTask(Runnable task) {
+        ExecutorService ex = streamExecutor;
+        if (ex == null) return;
+        try {
+            ex.execute(task);
+        } catch (Throwable error) {
+            log("event=hvs_stream_task_error err=" + error);
+        }
+    }
+
+    private void broadcastSmartAudioStreamState(boolean active) {
+        Context ctx = context;
+        if (ctx == null) return;
+        try {
+            BroadcastOptions options = BroadcastOptions.makeBasic();
+            options.setShareIdentityEnabled(true);
+            Intent intent = new Intent(HuaweiSmartAudioBridge.ACTION_HVS_STREAM)
+                    .setPackage(HuaweiSmartAudioBridge.PACKAGE)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_STREAM_ACTIVE, active);
+            ctx.sendBroadcast(intent, null, options.toBundle());
+        } catch (Throwable error) {
+            log("event=hvs_stream_broadcast_error err=" + error);
+        }
+    }
+
+    private void handleSelfHvsStreamState(boolean active) {
+        if (active != hvsStreamActive) {
+            log("event=hvs_stream_self_skip stale active=" + active);
+            return;
+        }
+        if (explicitTracking) {
+            log("event=hvs_stream_self_skip explicit active=" + active);
+            return;
+        }
+        if (isOwnedBySmartAudio()) {
+            log("event=hvs_stream_self_skip owner=smart_audio active=" + active);
+            return;
+        }
+        if (active) {
+            if (!hvsEnabled || hvsMode != 1) return;
+            long now = SystemClock.elapsedRealtime();
+            long sinceStop = hvsLastStopAt == 0 ? Long.MAX_VALUE : now - hvsLastStopAt;
+            if (sinceStop >= HVS_RECENTER_GAP_MS || hvsImuMode != 1) {
+                if (writeImuReport(true, "hvs_stream_start")) {
+                    hvsImuMode = 1;
+                    boolean reset = L2hcNative.nativeHvsRecenter();
+                    log("event=hvs_recenter since_stop_ms=" + sinceStop
+                            + " reset=" + (reset ? 1 : 0) + " path=legacy");
+                }
+            } else {
+                log("event=hvs_stream_recenter_skip since_stop_ms=" + sinceStop
+                        + " imu_mode=" + hvsImuMode);
+            }
+        } else {
+            // 播放暂停只做“虚拟停止”记录，不向耳机发 2B58 00，也不清 imuMode：
+            // 对齐官方：恢复时 pause<1900ms 保持原声场锚点；>=1900ms 才重发 Follow 归零。
+            log("event=hvs_stream_virtual_off reason=playback_stop imu_mode=" + hvsImuMode);
+        }
+    }
+
+    private boolean writeImuReport(boolean on, String reason) {
+        Session s = activeSession;
+        if (s == null || !s.isOpen() || isOwnedBySmartAudio()) {
+            log("event=imu_report_pending on=" + (on ? 1 : 0) + " reason=" + reason);
+            return false;
+        }
+        try {
+            s.write(L2hcMbbProtocol.imuReport(on));
+            log("event=tx imu_on=" + (on ? 1 : 0) + " reason=" + reason);
+            return true;
+        } catch (Throwable error) {
+            log("event=imu_report_error on=" + (on ? 1 : 0) + " reason=" + reason
+                    + " err=" + error);
+            return false;
+        }
+    }
+
+    /**
+     * 请求发送一次关闭耳机侧独立空间音频（feature 24 mode=0）（极昼D）。
+     * 部分耳机开启独立空间音频时会与 L2HC 互斥并回落到 AAC；本 ROM 上
+     * AAC→L2HC 原地重配置失败还可能把 A2DP 移出音频策略，造成扬声器出声。
+     * 因此在开启高清空间音频或调整其模式/声场时，需要额外关闭耳机侧独立空间音频开关。
+     */
+    public void requestIndependentOff(String reason) {
+        pendingIndependentOff = true;
+        log("event=indhvs_off_queued reason=" + reason
+                + " owner=" + (isOwnedBySmartAudio() ? 1 : 0));
+        Session s = activeSession;
+        if (s != null && !isOwnedBySmartAudio()) {
+            sendPendingIndependentOff(s, reason);
+        }
+    }
+
+    private void sendPendingIndependentOff(Session s, String reason) {
+        if (!pendingIndependentOff || s == null) return;
+        pendingIndependentOff = false;
+        try {
+            byte[] off = L2hcMbbProtocol.independentSetMode(0);
+            s.write(off);
+            log("event=indhvs_force_off reason=" + reason
+                    + " frame=" + L2hcMbbProtocol.hex(off));
+        } catch (Throwable error) {
+            log("event=indhvs_force_off_error reason=" + reason + " err=" + error);
+        }
     }
 
     /** 显式调试跟踪开关：HVS 未开启时也可单独让耳机开始/停止 IMU 上报。 */
@@ -178,6 +392,9 @@ public final class L2hcMbbSpatial {
         String m = mac.trim().toUpperCase();
         log("event=acl_disconnected mac=" + m);
         if (m.equals(currentMac)) {
+            hvsStreamActive = false;
+            hvsStopDebounceGen++;
+            hvsImuMode = 0;
             stopTrackingInternal(false);
         }
     }
@@ -191,6 +408,8 @@ public final class L2hcMbbSpatial {
                 + " connected=" + (activeSession != null && activeSession.isOpen() ? 1 : 0)
                 + " owner=" + (isOwnedBySmartAudio() ? 1 : 0)
                 + " owner_spp=" + (smartAudioSppReady ? 1 : 0)
+                + " stream=" + (hvsStreamActive ? 1 : 0)
+                + " imu_mode=" + hvsImuMode
                 + " a7_tlv=" + (includeOsVersionTlv ? 1 : 0);
     }
 
@@ -206,9 +425,15 @@ public final class L2hcMbbSpatial {
         smartAudioOwnerUntil = now + 6000L;
         boolean changedReady = smartAudioSppReady != sppReady;
         smartAudioSppReady = sppReady;
+        if (sppReady && pendingIndependentOff) {
+            // SmartAudio 桥接持有 SPP 时会代为发送关闭指令，避免模块侧之后重复补发。
+            pendingIndependentOff = false;
+            log("event=indhvs_off_delegated owner=smart_audio");
+        }
         if (!wasOwned) {
             log("event=smart_audio_owner active=1 spp_ready=" + (sppReady ? 1 : 0));
             Session s = activeSession;
+            hvsImuMode = 0;
             if (s != null) {
                 log("event=yield_close_session");
                 s.close();
@@ -310,6 +535,31 @@ public final class L2hcMbbSpatial {
                         int[] v = resolvedOsVersion();
                         s.write(L2hcMbbProtocol.spatialStatusSync(currentSpatialState(),
                                 includeOsVersionTlv, v[0], v[1]));
+                        sendPendingIndependentOff(s, "state_sync");
+                        if (!explicitTracking) {
+                            if (!hvsEnabled || hvsMode != 1) {
+                                if (hvsImuMode == 1) {
+                                    s.write(L2hcMbbProtocol.imuReport(false));
+                                    hvsImuMode = 0;
+                                    log("event=state_sync_imu_off reason=not_follow");
+                                }
+                            } else if (!hvsStreamActive) {
+                                if (hvsImuMode == 1) {
+                                    s.write(L2hcMbbProtocol.imuReport(false));
+                                    hvsImuMode = 0;
+                                    log("event=state_sync_imu_off reason=stream_inactive");
+                                }
+                            } else {
+                                long now = SystemClock.elapsedRealtime();
+                                long sinceStop = hvsLastStopAt == 0
+                                        ? Long.MAX_VALUE : now - hvsLastStopAt;
+                                if (sinceStop >= HVS_RECENTER_GAP_MS || hvsImuMode != 1) {
+                                    s.write(L2hcMbbProtocol.imuReport(true));
+                                    hvsImuMode = 1;
+                                    log("event=state_sync_imu_on reason=hvs_state");
+                                }
+                            }
+                        }
                     } catch (Throwable t) {
                         log("event=a7_sync_error err=" + t);
                     }
@@ -360,6 +610,7 @@ public final class L2hcMbbSpatial {
         } else {
             log("event=tracking_stop no_session");
         }
+        hvsImuMode = 0;
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
         }
@@ -396,6 +647,9 @@ public final class L2hcMbbSpatial {
                     continue;
                 }
                 activeSession = session;
+                // 新 SPP 会话下耳机侧 IMU 状态未知，按官方 effect start 重新走一次 2B58 判断。
+                hvsImuMode = 0;
+                sendPendingIndependentOff(session, "session_ready");
                 int[] ver = resolvedOsVersion();
                 byte[] a7 = L2hcMbbProtocol.spatialStatusSync(currentSpatialState(),
                         includeOsVersionTlv, ver[0], ver[1]);
@@ -404,8 +658,31 @@ public final class L2hcMbbSpatial {
                 log("event=tx a7 state=" + currentSpatialState() + " tlv="
                         + (includeOsVersionTlv ? 1 : 0) + " os=" + ver[0] + "." + ver[1]
                         + " frame=" + L2hcMbbProtocol.hex(a7));
-                session.write(imuOn);
-                log("event=tx imu_on frame=" + L2hcMbbProtocol.hex(imuOn));
+                boolean imuOnSent = false;
+                if (explicitTracking) {
+                    session.write(imuOn);
+                    hvsImuMode = 1;
+                    imuOnSent = true;
+                    log("event=tx imu_on reason=explicit frame="
+                            + L2hcMbbProtocol.hex(imuOn));
+                } else if (hvsEnabled && hvsMode == 1 && hvsStreamActive) {
+                    long sinceStop = hvsLastStopAt == 0
+                            ? Long.MAX_VALUE : SystemClock.elapsedRealtime() - hvsLastStopAt;
+                    if (sinceStop >= HVS_RECENTER_GAP_MS || hvsImuMode != 1) {
+                        session.write(imuOn);
+                        hvsImuMode = 1;
+                        imuOnSent = true;
+                        log("event=tx imu_on reason=session_ready frame="
+                                + L2hcMbbProtocol.hex(imuOn));
+                    } else {
+                        log("event=imu_on_skip reason=recenter_gap since_stop_ms=" + sinceStop);
+                    }
+                } else {
+                    // 官方只在 HVS effect 播放期间开 IMU；暂停/未起流先只保持 SPP，
+                    // 等编码流 start 回调再发 2B58 Follow，避免暂停期间把开启时头姿当零点。
+                    log("event=imu_on_deferred reason=hvs_state stream="
+                            + (hvsStreamActive ? 1 : 0) + " mode=" + currentSpatialState());
+                }
 
                 int retries = 0;
                 long sentAt = System.currentTimeMillis();
@@ -479,9 +756,10 @@ public final class L2hcMbbSpatial {
                         break;
                     }
                     if (!isCurrent(gen, mac)) break;
-                    if (reportCount == 0 && retries < IMU_MAX_RETRIES
+                    if (imuOnSent && reportCount == 0 && retries < IMU_MAX_RETRIES
                             && now - sentAt >= IMU_RETRY_MS
-                            && lastReportAt == 0) {
+                            && lastReportAt == 0
+                            && (explicitTracking || hvsStreamActive)) {
                         retries++;
                         session.write(imuOn);
                         sentAt = now;
@@ -494,7 +772,10 @@ public final class L2hcMbbSpatial {
                     log("event=track_loop_error err=" + err);
                 }
             } finally {
-                if (activeSession == session) activeSession = null;
+                if (activeSession == session) {
+                    activeSession = null;
+                    hvsImuMode = 0;
+                }
                 if (session != null) session.close();
             }
             if (isCurrent(gen, mac)) {

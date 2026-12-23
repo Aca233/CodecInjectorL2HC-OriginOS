@@ -26,6 +26,11 @@ bool install(const port::StackApi& stack);
 void set_enabled(bool enabled);
 bool is_enabled();
 
+// 发送 Hiecho AudioMgmt 场景请求（msgid 2，svc 2 / cmd 1）。
+// 官方在空间音频低延迟模式下发 17（GAME），退出时恢复 0。
+// bd 是 RawAddress 的 6 字节（蓝牙地址逆序），scene 为场景值。
+bool send_audio_scene(const uint8_t bd[6], uint8_t scene);
+
 }  // namespace echo
 }  // namespace l2hc
 

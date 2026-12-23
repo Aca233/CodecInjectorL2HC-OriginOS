@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "l2c_echo_hook.h"
+#include "hvs_hid_hook.h"
 #include "l2hc_codec_info.h"
 #include "l2hc_codec_state.h"
 #include "l2hc_codec_table.h"
@@ -30,6 +31,8 @@ bool bind_encoder(const port::StackApi& stack) {
     // （对方只提供 AAC）。失败不致命：codec 照样 bind。
     // 失败不致命：codec 照样 bind。
     echo::install(stack);
+    // 同样不致命：解析不到 bta_hh_co_data 只是退回没有 HID 头部追踪。
+    hvs_hid::install(stack);
 
     const port::EncoderInterface* encoder = bind(stack);
     if (!encoder) {
