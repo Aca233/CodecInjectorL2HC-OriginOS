@@ -442,3 +442,6 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 - 当前 HyperOS 无华为 AWARE `getAppType` 服务，模块暂不识别“游戏前台→21”，HVS 开启时统一发 17；后续若接入游戏前台检测再切 21。
 - 智慧音频“游戏低延迟/智能游戏低延迟”卡片走 MBB `2B 6C 01 01 01/00`（查询 `2B 6C 02 00/03 00`），与 Hiecho AudioMgmt scene 17 是两条独立路径；本轮未改其 UI/能力门禁，真机需确认点击后 SPP 日志出现 `rx_other cmd=6c` 及耳侧延迟变化。
 - 本轮已离线构建 `app-debug.apk` 成功；待手机连接后验证 `echo_lcb_order_flip`/`echo_req_sent`（svc=2）、`hvs_control event=hiecho_scene scene=17 ok=1`，再测试游戏前后台切换是否需要补 21。
+### 低延迟场景真机验证（ed35afed，2026-12-23 13:51）
+- 新 APK 安装并重启蓝牙后：`echo_lcb_order_flip`（逆序地址兜底命中）、`echo_req_sent a=9 b=2`、`echo_audio_scene a=1 b=17`、`echo_rx_rsp a=513 b=9`（耳机应答 AudioMgmt 0x0201），Hiecho scene 17 已真正送达。
+- 用户反馈低延迟模式听感正常，但偶发短暂断音。同期 BQR 多次上报 `A2DP choppy(0x03)`（mGlitchCount 1~3，RSSI -50~-59，linkQuality=MEDIUM，retransmission/noRx 偏高），未见 codec fallback/reconfigure 或 Hiecho 场景重复发送；初步判断为 640k L2HC 在中等链路质量下的空口 choppy，而非低延迟场景逻辑本身。
