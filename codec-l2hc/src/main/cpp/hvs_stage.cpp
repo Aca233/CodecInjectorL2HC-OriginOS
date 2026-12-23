@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
 #include <mutex>
 
 namespace l2hc {
@@ -54,6 +55,7 @@ using SetParaFn = int (*)(void*, void*, const void*);
 using ApplyFn = int (*)(void*, void*, HvsApplyArg*);
 
 std::mutex g_lock;
+std::mutex g_quat_lock;
 void* g_lib = nullptr;
 GetVersionFn g_get_version = nullptr;
 GetSizeFn g_get_size = nullptr;
@@ -66,11 +68,7 @@ void* g_fwout = nullptr;
 size_t g_state_size = 0;
 size_t g_multich_offset = 0;
 bool g_multich_search_done = false;
-float g_diag_peak_l = 0.0f;
-float g_diag_peak_r = 0.0f;
-uint32_t g_diag_near_l = 0;
-uint32_t g_diag_near_r = 0;
-uint32_t g_diag_blocks = 0;
+
 
 void* g_state = nullptr;
 void* g_scratch = nullptr;
@@ -80,7 +78,7 @@ uint8_t* g_reverb = nullptr;
 size_t g_reverb_len = 0;
 alignas(8) uint8_t g_config[kBlobSize];
 bool g_ready = false;
-bool g_enabled = false;
+std::atomic<bool> g_enabled{false};
 bool g_prefilled = false;
 int g_mode = 2;
 int g_room = 0;
@@ -335,6 +333,7 @@ bool apply_block_locked(const int32_t* in, int32_t* out) {
     arg.extra_channels = 0;
     arg.sentinel = static_cast<int16_t>(0xffff);
     if (g_mode == 1) {
+        std::lock_guard<std::mutex> qlock(g_quat_lock);
         for (int i = 0; i < 4; ++i) arg.quat[i] = g_quat[i];
     } else {
         arg.quat[0] = 1.0f;
@@ -415,23 +414,27 @@ void set_enabled(bool on) {
     std::lock_guard<std::mutex> lock(g_lock);
     if (on) {
         if (!ensure_init_locked()) {
-            g_enabled = false;
+            g_enabled.store(false, std::memory_order_release);
             HVS_LOGW("stage=hvs event=enable_failed");
             return;
         }
-        g_enabled = true;
+        // 启用时在控制线程同时预加载房间资产，避免首个音频回调里做 dlopen/文件 I/O/SetPara。
+        if (!ensure_room_locked()) {
+            HVS_LOGW("stage=hvs event=room_preload_failed room=%d", g_room);
+        }
+        g_enabled.store(true, std::memory_order_release);
         reset_stream_locked();
         HVS_LOGI("stage=hvs event=enabled mode=%d room=%d", g_mode, g_room);
     } else {
-        g_enabled = false;
+        g_enabled.store(false, std::memory_order_release);
         reset_stream_locked();
         HVS_LOGI("stage=hvs event=disabled");
     }
 }
 
 bool enabled() {
-    std::lock_guard<std::mutex> lock(g_lock);
-    return g_enabled;
+    // 36Hz HID hook / 100Hz 音频路径先走无锁快路径，避免与 DSP Apply 争用 g_lock。
+    return g_enabled.load(std::memory_order_acquire);
 }
 
 void set_mode(int m) {
@@ -450,6 +453,12 @@ void set_room(int r) {
     std::lock_guard<std::mutex> lock(g_lock);
     if (r < 0 || r >= kRoomCount) return;
     g_room = r;
+    // 在控制线程预加载房间资产，避免首次应用落到音频线程做文件 I/O / SetPara。
+    if (g_enabled.load(std::memory_order_acquire) && ensure_init_locked()) {
+        if (!ensure_room_locked()) {
+            HVS_LOGW("stage=hvs event=room_preload_failed room=%d", g_room);
+        }
+    }
     HVS_LOGI("stage=hvs event=room_pending room=%d", g_room);
 }
 
@@ -459,7 +468,8 @@ int room() {
 }
 
 void set_quaternion(float w, float x, float y, float z) {
-    std::lock_guard<std::mutex> lock(g_lock);
+    // 独立轻量锁：HID 36Hz 四元数更新不阻塞 DSP Apply / 房间切换。
+    std::lock_guard<std::mutex> lock(g_quat_lock);
     const float n = sqrtf(w * w + x * x + y * y + z * z);
     if (n > 1e-6f) {
         g_quat[0] = w / n;
@@ -490,10 +500,13 @@ void end_stream() {
 
 bool recenter() {
     std::lock_guard<std::mutex> lock(g_lock);
-    g_quat[0] = 1.0f;
-    g_quat[1] = g_quat[2] = g_quat[3] = 0.0f;
+    {
+        std::lock_guard<std::mutex> qlock(g_quat_lock);
+        g_quat[0] = 1.0f;
+        g_quat[1] = g_quat[2] = g_quat[3] = 0.0f;
+        g_log_quat_after_recenter = true;
+    }
     reset_stream_locked();
-    g_log_quat_after_recenter = true;
     if (!g_ready || !g_state || !g_scratch) {
         HVS_LOGI("stage=hvs event=recenter ready=0");
         return true;
@@ -513,8 +526,9 @@ bool recenter() {
 }
 
 bool process_24bit(const uint8_t* in, uint8_t* out, size_t frames, uint32_t sample_rate) {
+    if (!g_enabled.load(std::memory_order_acquire) || !in || !out || frames == 0) return false;
     std::lock_guard<std::mutex> lock(g_lock);
-    if (!g_enabled || !in || !out || frames == 0) return false;
+    if (!g_enabled.load(std::memory_order_acquire)) return false;
     if (sample_rate != kSampleRate) {
         if (g_warned_rate != static_cast<int>(sample_rate)) {
             g_warned_rate = static_cast<int>(sample_rate);
@@ -562,18 +576,9 @@ bool process_24bit(const uint8_t* in, uint8_t* out, size_t frames, uint32_t samp
         reset_stream_locked();
         return false;
     }
-    const double near_threshold = 0.97 * 2147483648.0;
     for (size_t i = 0; i < frames; ++i) {
-        const int32_t raw_l = g_out_fifo[i * 2];
-        const int32_t raw_r = g_out_fifo[i * 2 + 1];
-        const float peak_l = static_cast<float>(fabs(static_cast<double>(raw_l)) / 2147483648.0);
-        const float peak_r = static_cast<float>(fabs(static_cast<double>(raw_r)) / 2147483648.0);
-        if (peak_l > g_diag_peak_l) g_diag_peak_l = peak_l;
-        if (peak_r > g_diag_peak_r) g_diag_peak_r = peak_r;
-        if (fabs(static_cast<double>(raw_l)) >= near_threshold) ++g_diag_near_l;
-        if (fabs(static_cast<double>(raw_r)) >= near_threshold) ++g_diag_near_r;
-        const int32_t l = clamp24(raw_l);
-        const int32_t r = clamp24(raw_r);
+        const int32_t l = clamp24(g_out_fifo[i * 2]);
+        const int32_t r = clamp24(g_out_fifo[i * 2 + 1]);
         uint8_t* p = out + i * 6;
         const uint32_t ul = static_cast<uint32_t>(l);
         const uint32_t ur = static_cast<uint32_t>(r);
@@ -585,15 +590,6 @@ bool process_24bit(const uint8_t* in, uint8_t* out, size_t frames, uint32_t samp
         p[5] = static_cast<uint8_t>((ur >> 16) & 0xff);
     }
     pop_out_locked(frames);
-    if (++g_diag_blocks >= 200) {
-        if (g_diag_peak_l > 0.95f || g_diag_peak_r > 0.95f || g_diag_near_l || g_diag_near_r) {
-            HVS_LOGW("stage=hvs event=peak maxL=%.4f maxR=%.4f nearL=%u nearR=%u room=%d mode=%d",
-                     g_diag_peak_l, g_diag_peak_r, g_diag_near_l, g_diag_near_r, g_room, g_mode);
-        }
-        g_diag_peak_l = g_diag_peak_r = 0.0f;
-        g_diag_near_l = g_diag_near_r = 0;
-        g_diag_blocks = 0;
-    }
     return true;
 }
 

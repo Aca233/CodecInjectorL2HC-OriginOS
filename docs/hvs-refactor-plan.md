@@ -7,7 +7,8 @@
 > 进度（2026-12-23）：
 > - Phase 1 已完成并提交（`b8914a9`）：清理 BLE/UUID 探针、A7 覆盖与 native stream 回调死链。
 > - Phase 2/3 已完成并提交：按上游 `SscFeature` 同包拆类的做法，在 `io.github.wxxsfxyzm.codecinjector.l2hc` 同包新增 `HvsTargets` / `HvsRateGuard` / `HvsLinkGuard` / `HvsController` / `HvsDebugReceiver`，`L2hcFeature` 只保留薄接入点；共享协议切包与 SmartAudio 状态机统一留给 Phase 4。
-> - 无 SSC 真机，SSC 隔离仅做静态核对；Phase 4/5/6 待续。
+> - Phase 5 部分完成：HVS 关闭时停止 200ms 播放监测轮询；native `g_enabled` 原子无锁快路径、四元数独立锁、控制线程预加载房间、移除音频路径逐样本诊断。
+> - 无 SSC 真机，SSC 隔离仅做静态核对；Phase 4、Phase 5 其余项与 Phase 6 待续。
 
 ## 1. 复盘结论
 

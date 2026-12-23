@@ -153,13 +153,14 @@ public final class L2hcMbbSpatial {
                 }
             }
         }
-        startPlaybackActivityWatch();
+        if (hvsEnabled) startPlaybackActivityWatch();
         log("event=configured a7_tlv=" + includeOsVersionTlv);
     }
 
     public void updateHvsState(boolean enabled, int mode) {
         this.hvsEnabled = enabled;
         this.hvsMode = mode;
+        if (enabled) startPlaybackActivityWatch();
         syncTracking(null);
     }
 
@@ -227,8 +228,13 @@ public final class L2hcMbbSpatial {
                 } catch (Throwable error) {
                     log("event=hvs_playback_watch_error err=" + error);
                 }
-                Handler next = mainHandler;
-                if (next != null) next.postDelayed(this, HVS_PLAYBACK_POLL_MS);
+                // 仅在 HVS 开启或仍有虚拟流需要收尾时轮询；关闭后自动停表，避免蓝牙主线程常驻唤醒。
+                if (hvsEnabled || hvsStreamActive) {
+                    Handler next = mainHandler;
+                    if (next != null) next.postDelayed(this, HVS_PLAYBACK_POLL_MS);
+                } else {
+                    playbackWatchStarted = false;
+                }
             }
         }, HVS_PLAYBACK_POLL_MS);
     }
