@@ -2,6 +2,7 @@
 #include "hvs_hid_hook.h"
 
 #include <atomic>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -13,20 +14,243 @@ namespace l2hc {
 namespace hvs_hid {
 namespace {
 
-// unsigned char bta_hh_co_data(unsigned char dev_handle, unsigned char* data,
-//                             unsigned short len)
-// Xiaomi 的 libbluetooth_jni.so 带 .gnu_debugdata，运行时按修饰名解析；
-// 报告数据开头就是 HID report id 0x2B。
 using HhCoData = void (*)(uint8_t, uint8_t*, uint16_t);
+using RejectIncomingConnection = void (*)(uint8_t);
+
+// hh_open_handler(tBTA_HH_CONN&) 在收到耳机主动发起的 incoming HID 连接、
+// 但本地没有待处理 connect request 时，会保存 pending incoming 并启动 1s
+// 定时器，超时后由 reject_incoming_connection 断开（日志见
+// "Unexpected incoming HID connection, wait for local connect request"）。
+// 根因修复：在目标耳机的 incoming 被保存后立刻调用 btif_hh_connect，
+// 命中其 "Resume pending incoming connection" 分支，补齐 btif_hh 设备表项
+// 并走正常的 bta_hh_co_open / connection_state_cb，而不是等超时拒绝（极昼D）。
+using HhOpenHandler = void (*)(void* conn);
+// AArch64 上 btif_hh_connect 的返回值经 x8(sret) 返回，参数为
+// (AclLinkSpec const* spec, bool direct)。用大于 16 字节的返回结构让编译器
+// 按 AAPCS64 把返回缓冲区放进 x8，避免误占 x0 的参数位（极昼D）。
+struct HhConnectStatus {
+    uint32_t value;
+    uint32_t pad[7];
+};
+using BtifHhConnect = HhConnectStatus (*)(const void* link_spec, bool direct);
 
 constexpr char kSymHhCoData[] = "_Z14bta_hh_co_datahPht";
+constexpr char kSymRejectIncoming[] = "_ZL26reject_incoming_connectionh";
+constexpr char kSymHhOpenHandler[] = "_ZL15hh_open_handlerR12tBTA_HH_CONN";
+constexpr char kSymBtifHhConnect[] = "_Z15btif_hh_connectRK11AclLinkSpecb";
+constexpr char kSymCancelPending[] =
+    "_ZL40cancel_pending_incoming_connection_timerb";
+
+// pending incoming 全局结构（当前 AOSP/MiuiBluetooth 布局，与 AclLinkSpec 一致）：
+// +0x00 1B 字段 +0x01 RawAddress(6B) +0x07 transport(1B)
+// +0x08 status(1B) +0x09 handle(1B) +0x10 alarm_t*。
+// 该结构没有导出数据符号，改为从相关函数的 ADRP+ADD 机器码里动态解析基址，
+// 不再写死 .bss 偏移，避免其他机型/版本同名函数但布局不同时误读（极昼D）。
+constexpr uint64_t kNoTargetAddr = ~uint64_t{0};
+constexpr int kMaxMemRanges = 512;
+constexpr int kMaxBssRefs = 24;
+
+struct MemRange {
+    uintptr_t start;
+    uintptr_t end;
+    bool readable;
+    bool writable;
+};
 
 std::atomic<bool> g_installed{false};
 std::atomic<uint32_t> g_frames{0};
 std::atomic<uint32_t> g_seen_259{0};
 std::atomic<bool> g_parse_failed_logged{false};
 std::atomic<bool> g_order_bad{false};
+std::atomic<uint64_t> g_target_addr{kNoTargetAddr};
+std::atomic<bool> g_resuming{false};
 HhCoData original_co_data = nullptr;
+RejectIncomingConnection original_reject_incoming = nullptr;
+HhOpenHandler original_hh_open_handler = nullptr;
+BtifHhConnect btif_hh_connect_fn = nullptr;
+uint8_t* g_pending_incoming = nullptr;
+
+int load_mem_ranges(MemRange* ranges, int max_ranges) {
+    FILE* maps = fopen("/proc/self/maps", "re");
+    if (!maps) return 0;
+    int count = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long start = 0;
+        unsigned long end = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+        if (count >= max_ranges) break;
+        ranges[count].start = static_cast<uintptr_t>(start);
+        ranges[count].end = static_cast<uintptr_t>(end);
+        ranges[count].readable = perms[0] == 'r';
+        ranges[count].writable = perms[1] == 'w';
+        ++count;
+    }
+    fclose(maps);
+    return count;
+}
+
+bool range_covers(const MemRange* ranges, int count, uintptr_t addr,
+                  size_t len, bool need_write) {
+    if (addr + len < addr) return false;
+    for (int i = 0; i < count; ++i) {
+        const MemRange& r = ranges[i];
+        if (!r.readable || (need_write && !r.writable)) continue;
+        if (addr >= r.start && addr + len <= r.end) return true;
+    }
+    return false;
+}
+
+uintptr_t readable_limit(const MemRange* ranges, int count, uintptr_t addr) {
+    for (int i = 0; i < count; ++i) {
+        const MemRange& r = ranges[i];
+        if (r.readable && addr >= r.start && addr < r.end) return r.end;
+    }
+    return 0;
+}
+
+bool contains_ref(const uintptr_t* refs, int count, uintptr_t addr) {
+    for (int i = 0; i < count; ++i) {
+        if (refs[i] == addr) return true;
+    }
+    return false;
+}
+
+// 在 func 起始的 scan_len 字节里解码 AArch64 的 ADRP+ADD(imm) 指令对，
+// 收集落在可写内存中的基址。只用于定位 .bss 里的本地静态结构（极昼D）。
+int collect_writable_refs(uintptr_t func, size_t scan_len,
+                          const MemRange* ranges, int range_count,
+                          uintptr_t* out, int max_out) {
+    if (!func) return 0;
+    const uintptr_t map_end = readable_limit(ranges, range_count, func);
+    if (!map_end) return 0;
+    uintptr_t end = func + scan_len;
+    if (end > map_end) end = map_end;
+    int count = 0;
+    for (uintptr_t pc = func; pc + 8 <= end; pc += 4) {
+        const uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
+        // ADRP Xd, label
+        if ((insn & 0x9F000000u) != 0x90000000u) continue;
+        const int rd = static_cast<int>(insn & 0x1Fu);
+        const uint64_t immlo = (insn >> 29) & 0x3u;
+        const uint64_t immhi = (insn >> 5) & 0x7FFFFu;
+        const int64_t imm =
+            (static_cast<int64_t>(((immhi << 2) | immlo) << 43)) >> 43;
+        const uintptr_t page =
+            (pc & ~static_cast<uintptr_t>(0xFFF)) +
+            static_cast<uintptr_t>(imm << 12);
+        // 编译器通常紧跟着 ADD Xd, Xd, #imm；最多容忍中间隔 1 条指令。
+        for (int step = 1; step <= 2; ++step) {
+            const uintptr_t pc2 = pc + static_cast<uintptr_t>(step) * 4;
+            if (pc2 + 4 > end) break;
+            const uint32_t insn2 = *reinterpret_cast<const uint32_t*>(pc2);
+            // ADD (immediate), 64-bit: sf=1, op=0, S=0
+            if ((insn2 & 0xFF800000u) != 0x91000000u) continue;
+            const int rn2 = static_cast<int>((insn2 >> 5) & 0x1Fu);
+            if (rn2 != rd) continue;
+            const uint64_t imm12 = (insn2 >> 10) & 0xFFFu;
+            const bool shift12 = ((insn2 >> 22) & 1u) != 0;
+            const uintptr_t target =
+                page + static_cast<uintptr_t>(imm12 << (shift12 ? 12 : 0));
+            if (!range_covers(ranges, range_count, target, 0x18, true)) {
+                continue;
+            }
+            if (!contains_ref(out, count, target) && count < max_out) {
+                out[count++] = target;
+            }
+        }
+    }
+    return count;
+}
+
+// 交叉验证 cancel/reject/hh_open_handler/btif_hh_connect 共同引用的可写静态变量。
+uint8_t* resolve_pending_incoming(const port::StackApi& stack, void* hh_open,
+                                  void* btif_connect, void* reject_incoming,
+                                  void* cancel_pending) {
+    if (!hh_open || !btif_connect || !reject_incoming || !cancel_pending) {
+        return nullptr;
+    }
+    MemRange ranges[kMaxMemRanges];
+    const int range_count = load_mem_ranges(ranges, kMaxMemRanges);
+    if (!range_count) return nullptr;
+
+    uintptr_t cancel_refs[kMaxBssRefs];
+    uintptr_t reject_refs[kMaxBssRefs];
+    uintptr_t open_refs[kMaxBssRefs];
+    uintptr_t connect_refs[kMaxBssRefs];
+    const int nc = collect_writable_refs(
+        reinterpret_cast<uintptr_t>(cancel_pending), 0x150, ranges, range_count,
+        cancel_refs, kMaxBssRefs);
+    const int nr = collect_writable_refs(
+        reinterpret_cast<uintptr_t>(reject_incoming), 0x300, ranges, range_count,
+        reject_refs, kMaxBssRefs);
+    const int no = collect_writable_refs(
+        reinterpret_cast<uintptr_t>(hh_open), 0x480, ranges, range_count,
+        open_refs, kMaxBssRefs);
+    const int nb = collect_writable_refs(
+        reinterpret_cast<uintptr_t>(btif_connect), 0x900, ranges, range_count,
+        connect_refs, kMaxBssRefs);
+    port::info("hvs_hid_pending_scan", nc * 1000 + nr,
+               no * 1000 + nb);
+
+    uintptr_t candidates[8];
+    int candidate_count = 0;
+    for (int i = 0; i < nc && candidate_count < 8; ++i) {
+        const uintptr_t addr = cancel_refs[i];
+        if (contains_ref(reject_refs, nr, addr) &&
+            contains_ref(open_refs, no, addr) &&
+            contains_ref(connect_refs, nb, addr)) {
+            if (!contains_ref(candidates, candidate_count, addr)) {
+                candidates[candidate_count++] = addr;
+            }
+        }
+    }
+    // 有的编译版本同时引用了 base 和 base+1（地址判空），优先 8/16 对齐基址。
+    if (candidate_count > 1) {
+        uintptr_t aligned = 0;
+        int aligned_count = 0;
+        for (int i = 0; i < candidate_count; ++i) {
+            if ((candidates[i] & 7u) == 0) {
+                aligned = candidates[i];
+                ++aligned_count;
+            }
+        }
+        if (aligned_count == 1) {
+            candidate_count = 1;
+            candidates[0] = aligned;
+        }
+    }
+    if (candidate_count != 1) {
+        port::info("hvs_hid_pending_ambiguous", candidate_count,
+                   nc * 100 + nr);
+        return nullptr;
+    }
+    uint8_t* result = reinterpret_cast<uint8_t*>(candidates[0]);
+    port::info("hvs_hid_pending_resolved",
+               static_cast<int>((candidates[0] - stack.base) & 0x7fffffff), 1);
+    return result;
+}
+
+uint64_t pack_addr(const uint8_t* addr) {
+    uint64_t value = 0;
+    for (int i = 0; i < 6; ++i) {
+        value |= static_cast<uint64_t>(addr[i]) << (8 * i);
+    }
+    return value;
+}
+
+bool pending_matches_target(const uint8_t* pending, uint64_t target,
+                            const uint8_t* conn) {
+    if (!pending || !conn) return false;
+    if (pack_addr(pending + 1) != target) return false;
+    // 校验同一连接的关键字段，防止原函数走正常接受路径时误命中残留 pending。
+    if (pending[7] != conn[7] || pending[8] != conn[8] ||
+        pending[9] != conn[9]) {
+        return false;
+    }
+    return true;
+}
 
 // 2B 59 01 04 <order:4 LE> 02 10 <quat:4*LE float>，与 AAM16 / Java
 // L2hcMbbProtocol.parseImuReport 保持同样的 TLV 解析。
@@ -59,14 +283,14 @@ bool parse_hid_imu(const uint8_t* data, uint16_t len, int32_t* order_out,
 }
 
 void hook_bta_hh_co_data(uint8_t handle, uint8_t* data, uint16_t len) {
-    // 无论 HVS 开关状态都记前几帧，便于区分“耳机根本没上报 2B59”与
-    // “上报了但解析/order 异常”（极昼D）。
+    // 记录前几帧，便于区分“耳机根本没上报 2B59”与“上报了但解析/order 异常”（极昼D）。
     if (data && len >= 8 && data[0] == 0x2B && data[1] == 0x59) {
         const uint32_t seen =
             g_seen_259.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (seen <= 3)
+        if (seen <= 3) {
             port::info("hvs_hid_seen", static_cast<int>(seen),
                        hvs::enabled() ? 1 : 0);
+        }
         if (hvs::enabled()) {
             int32_t order = 0;
             float q[4];
@@ -74,20 +298,28 @@ void hook_bta_hh_co_data(uint8_t handle, uint8_t* data, uint16_t len) {
                 if (order == -1) {
                     // 对齐官方 SpatialAudioApi.N0：order==-1 表示 IMU 异常/未就绪，
                     // 官方此时停止空间音频并重发 2B58 stop；这里先记录一次便于诊断。
-                    if (!g_order_bad.exchange(true))
+                    if (!g_order_bad.exchange(true)) {
                         port::info("hvs_hid_order_abnormal", order,
                                    static_cast<int>(seen));
+                        // IMU 异常时不能继续沿用上一帧姿态；回退到 identity，
+                        // 与 SPP / 智慧音频代理路径丢弃异常并停止 Follow 对齐（极昼D）。
+                        hvs::set_quaternion(1.0f, 0.0f, 0.0f, 0.0f);
+                    }
                 } else {
-                    if (g_order_bad.exchange(false))
+                    if (g_order_bad.exchange(false)) {
                         port::info("hvs_hid_order_recovered", order,
                                    static_cast<int>(seen));
-                    // 映射到 HVS {w,x,y,z} = {f0, f2, -f3, -f1}，与 Java
-                    // ImuReport.toHvsQuaternion() 一致。
+                    }
+                    // HVS {w,x,y,z} 对齐官方 AAM16：{f0, f2, -f3, -f1}。
+                    // Mate80 Pro ODM 的 HVS 1.5 库需搭配 ODM 6.3 配置；之前用
+                    // 云 v6.4 配置时低头 f2>0 响度变大，不能靠翻转俯仰轴掩盖
+                    // （极昼D）。
                     hvs::set_quaternion(q[0], q[2], -q[3], -q[1]);
                     const uint32_t n =
                         g_frames.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (n <= 3 || (n % 360) == 0)
+                    if (n <= 3 || (n % 360) == 0) {
                         port::info("hvs_hid_imu", static_cast<int>(n), order);
+                    }
                 }
             } else if (!g_parse_failed_logged.exchange(true)) {
                 port::info("hvs_hid_parse_failed", len, 0);
@@ -97,17 +329,66 @@ void hook_bta_hh_co_data(uint8_t handle, uint8_t* data, uint16_t len) {
     if (original_co_data) original_co_data(handle, data, len);
 }
 
+void hook_hh_open_handler(void* conn) {
+    if (original_hh_open_handler) original_hh_open_handler(conn);
+    if (!conn || !g_pending_incoming || !btif_hh_connect_fn) return;
+    const uint64_t target = g_target_addr.load(std::memory_order_acquire);
+    if (target == kNoTargetAddr) return;
+    const uint8_t* c = static_cast<const uint8_t*>(conn);
+    if (!pending_matches_target(g_pending_incoming, target, c)) return;
+    if (g_resuming.exchange(true)) return;
+    port::info("hvs_hid_resume_incoming", static_cast<int>(c[9]), 0);
+    HhConnectStatus status{};
+    btif_hh_connect_fn(g_pending_incoming, true);
+    port::info("hvs_hid_resume_result", static_cast<int>(status.value),
+               static_cast<int>(c[9]));
+    g_resuming.store(false);
+}
+
+void hook_reject_incoming_connection(uint8_t handle) {
+    // 只对“确实是当前 HVS 目标耳机且仍挂在 pending 中”的超时回调放行；
+    // 不再使用 HVS 开启就放行任意 handle / 已知 IMU 句柄之类的宽泛兜底，
+    // 避免影响其他 HID 设备或耳机；其他情况全部交还原生 reject（极昼D）。
+    const uint64_t target = g_target_addr.load(std::memory_order_acquire);
+    if (g_pending_incoming && target != kNoTargetAddr &&
+        pack_addr(g_pending_incoming + 1) == target &&
+        g_pending_incoming[9] == handle) {
+        port::info("hvs_hid_keep_target_pending", static_cast<int>(handle), 1);
+        return;
+    }
+    if (original_reject_incoming) original_reject_incoming(handle);
+}
+
 }  // namespace
+
+void set_target_addr(const uint8_t addr[6]) {
+    if (!addr) {
+        g_target_addr.store(kNoTargetAddr, std::memory_order_release);
+        return;
+    }
+    const uint64_t packed = pack_addr(addr);
+    g_target_addr.store(packed == 0 ? kNoTargetAddr : packed,
+                        std::memory_order_release);
+}
 
 bool install(const port::StackApi& stack) {
     if (g_installed.load()) return true;
     void* co_data = nullptr;
+    void* reject_incoming = nullptr;
+    void* hh_open = nullptr;
+    void* btif_connect = nullptr;
+    void* cancel_pending = nullptr;
     port::SymbolQuery queries[] = {
         {kSymHhCoData, &co_data},
+        {kSymRejectIncoming, &reject_incoming},
+        {kSymHhOpenHandler, &hh_open},
+        {kSymBtifHhConnect, &btif_connect},
+        {kSymCancelPending, &cancel_pending},
     };
-    const size_t found = port::resolve_symbols(stack.image, stack.base, queries, 1);
-    port::info("hvs_hid_symbols", static_cast<int>(found), 1);
-    if (found != 1 || !co_data) {
+    const size_t found =
+        port::resolve_symbols(stack.image, stack.base, queries, 5);
+    port::info("hvs_hid_symbols", static_cast<int>(found), 5);
+    if (!co_data) {
         port::info("hvs_hid_symbol_missing", 0, 0);
         return false;
     }
@@ -119,6 +400,51 @@ bool install(const port::StackApi& stack) {
         return false;
     }
     original_co_data = reinterpret_cast<HhCoData>(backup);
+
+    if (reject_incoming) {
+        void* reject_backup = nullptr;
+        if (port::add_hook(reject_incoming,
+                           reinterpret_cast<void*>(
+                               &hook_reject_incoming_connection),
+                           &reject_backup) == 0 &&
+            reject_backup) {
+            original_reject_incoming =
+                reinterpret_cast<RejectIncomingConnection>(reject_backup);
+            port::info("hvs_hid_reject_installed", 0, 0);
+        } else {
+            port::info("hvs_hid_reject_hook_failed", 0, 0);
+        }
+    } else {
+        port::info("hvs_hid_reject_symbol_missing", 0, 0);
+    }
+
+    if (hh_open && btif_connect) {
+        g_pending_incoming = resolve_pending_incoming(
+            stack, hh_open, btif_connect, reject_incoming, cancel_pending);
+        if (g_pending_incoming) {
+            void* open_backup = nullptr;
+            if (port::add_hook(hh_open,
+                               reinterpret_cast<void*>(&hook_hh_open_handler),
+                               &open_backup) == 0 &&
+                open_backup) {
+                original_hh_open_handler =
+                    reinterpret_cast<HhOpenHandler>(open_backup);
+                btif_hh_connect_fn =
+                    reinterpret_cast<BtifHhConnect>(btif_connect);
+                port::info("hvs_hid_root_installed", 1, 0);
+            } else {
+                port::info("hvs_hid_root_hook_failed", 0, 0);
+                g_pending_incoming = nullptr;
+            }
+        } else {
+            port::info("hvs_hid_root_resolve_failed",
+                       cancel_pending ? 1 : 0, 0);
+        }
+    } else {
+        port::info("hvs_hid_root_symbol_missing", hh_open ? 1 : 0,
+                   btif_connect ? 1 : 0);
+    }
+
     g_installed.store(true);
     port::info("hvs_hid_installed", 0, 0);
     return true;

@@ -17,6 +17,7 @@ build/
 # source unavailable -- do not redistribute outside this project.
 !/app/src/main/jniLibs/
 !/app/src/main/jniLibs/arm64-v8a/libl2hcV2.so
+!/app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so
 *.aab
 *.jks
 *.keystore

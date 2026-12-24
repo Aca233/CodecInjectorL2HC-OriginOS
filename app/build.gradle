@@ -72,6 +72,8 @@ android {
         jniLibs {
             // The module carries its own SSC encoder; never package a proprietary one left in jniLibs.
             excludes += ["**/libScalable_Encoder.so"]
+            // HVS 1.5 库的 section header 是 repair_hvs_elf.py 修过的，禁止 AGP strip 改写 ELF（极昼D）。
+            keepDebugSymbols += ["**/libaudio_hvs_1_5.so"]
         }
         resources {
             excludes += ["kotlin/**", "META-INF/*.kotlin_module", "META-INF/*.version",

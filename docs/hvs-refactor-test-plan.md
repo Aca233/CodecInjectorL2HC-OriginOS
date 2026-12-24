@@ -101,8 +101,8 @@ $adb='G:\L2HC\work\tools\android-sdk\platform-tools\adb.exe'
 
 | 用例 | 操作 | 预期日志/现象 |
 |---|---|---|
-| E1 | 开启 HVS 时当前 L2HC 为 96k | `stage=l2hc_rate hvs_save_prev_hz=96000`；随后偏好 48000；`hvs_rate_force`/`hvs_keep_48k` 成功；实际 L2HC 协商到 48k |
-| E2 | 关闭 HVS | `stage=l2hc_rate hvs_restore_prev_hz=96000`；若当前仍为 L2HC 则尝试恢复 96k；重启蓝牙后偏好保持恢复结果 |
+| E1 | 开启 HVS 时当前 L2HC 为 96k | 不改写全局 `rate_hz` 基础偏好；目标设备 `hvs_rate_force`/`hvs_force_48k`/`hvs_keep_48k` 成功，实际 L2HC 协商到 48k；非目标 L2HC 设备仍用基础偏好 |
+| E2 | 关闭 HVS | `hvs_restore_base native_hz=<基础偏好>`；若目标当前仍为 L2HC 则 `hvs_restore_force ... to=<基础偏好>`；重启蓝牙后基础偏好不变 |
 | E3 | 连接时耳机抢跑 AAC，HVS 开启 | `stage=l2hc_auto_select ... hvs_reconnect_repair=1` → `repair_disconnect_sent` → `repair_disconnected` → `repair_pref_set` → `repair_connect_sent`；新连接直接协商 L2HC，不回落扬声器 |
 | E4 | 短时间内重复 AAC→L2HC 触发 | 15 秒内出现 `hvs_repair_skip_recent=1`，不反复断开 A2DP |
 | E5 | 重启蓝牙（HVS 开启持久化） | 重启后自动恢复 HVS 状态；`hvs_hid_guard installed=1`；`connected_retry` 后重新 scene 17；手机侧 HID 抢连被跳过（`event=skip_phone_connect`），头部追踪可用 |
@@ -122,8 +122,8 @@ $adb='G:\L2HC\work\tools\android-sdk\platform-tools\adb.exe'
 
 由于没有 SSC / AAC-ELD 耳机，本项只做代码与日志核对，真机回归留待有硬件时补测：
 
-1. `HvsTargets.isTargetDevice/isTargetAddr`：HVS 目标 MAC 存在时只匹配目标地址；目标为空时才按华为产品名候选判断。
-2. `HvsLinkGuard.install`：只有 `HvsController.isEnabled() && audio && isTarget` 才拦截 HID `connect(BluetoothDevice)`。
+1. `HvsTargets.isTargetDevice/isTargetAddr`：只匹配已登记的 HVS 目标地址；目标为空时不回落华为候选设备（候选只在首次登记目标时使用）。`HvsController.rememberTarget` 登记后锁定，目标离线时其他华为耳机不能覆盖。
+2. `HvsLinkGuard.install`：仅对已登记的 HVS 目标地址拦截 HID `connect(BluetoothDevice)`，不再按 `AUDIO_VIDEO` 或华为产品名兜底。
 3. `HvsLinkGuard.tryRepairToL2hc`：只有 `HvsController.isEnabled() && HvsController.isTargetDevice(device)` 才触发 A2DP 修复；非目标设备继续走 `respect_peer`。
 4. `HvsRateGuard.handleHvsRate`：非 HVS 目标不强制 48k，继续原 L2HC 采样率纠偏。
 5. `HvsController.sendHiechoScene`：只发给 `hvsTargetAddr`，不会回落到 `activeDevice` 发往非目标设备。

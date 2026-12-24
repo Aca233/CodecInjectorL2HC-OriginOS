@@ -7,44 +7,76 @@ import android.bluetooth.BluetoothDevice;
 import android.content.SharedPreferences;
 import io.github.wxxsfxyzm.codecinjector.core.BluetoothHost;
 
-/** HVS 48 kHz 采样率限制与恢复（极昼D）。 */
+/** HVS 目标设备 48 kHz 采样率限制与恢复；不污染其他 L2HC 设备的用户速率偏好（极昼D）。 */
 final class HvsRateGuard {
     private static final String PREF_RATE_BEFORE_HVS = "rate_hz_before_hvs";
 
     private HvsRateGuard() {
     }
 
-    static void syncRestoredRate(boolean enabled) {
-        SharedPreferences current = L2hcFeature.prefs;
-        if (enabled) {
-            saveBeforeHvs();
-            if (L2hcFeature.savedRateHz() != 48000) L2hcFeature.setRatePreference(48000);
-            return;
-        }
-        if (current != null && current.contains(PREF_RATE_BEFORE_HVS)) {
-            int restoreHz = current.getInt(PREF_RATE_BEFORE_HVS, 0);
-            current.edit().remove(PREF_RATE_BEFORE_HVS).apply();
-            L2hcFeature.setRatePreference(restoreHz);
-            L2hcFeature.log("stage=l2hc_rate hvs_restore_prev_hz=" + restoreHz
-                    + " reason=restore_disabled");
+    /** 目标设备在 HVS 开启时有效偏好为 48k，其它设备始终使用用户基础偏好。 */
+    static int effectiveRateHz(BluetoothDevice device) {
+        if (HvsController.isEnabled() && HvsController.isTargetDevice(device)) return 48000;
+        return L2hcFeature.savedRateHz();
+    }
+
+    private static boolean isActiveTarget(BluetoothHost host) {
+        if (host == null) return false;
+        try {
+            BluetoothDevice device = host.activeDevice();
+            return device != null && HvsController.isTargetDevice(device);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
-    private static void saveBeforeHvs() {
+    /**
+     * 恢复阶段同步 native 运行时速率。旧版本曾把 HVS 48k 写入全局 rate_hz，
+     * 这里用 rate_hz_before_hvs 备份把用户基础偏好迁回，避免影响其他 L2HC 设备。
+     */
+    static void syncRestoredRate(BluetoothHost host, boolean enabled) {
         SharedPreferences current = L2hcFeature.prefs;
-        if (current == null || current.contains(PREF_RATE_BEFORE_HVS)) return;
-        int previous = L2hcFeature.savedRateHz();
-        current.edit().putInt(PREF_RATE_BEFORE_HVS, previous).apply();
-        L2hcFeature.log("stage=l2hc_rate hvs_save_prev_hz=" + previous);
+        if (current != null && current.contains(PREF_RATE_BEFORE_HVS)) {
+            int base = current.getInt(PREF_RATE_BEFORE_HVS, 0);
+            current.edit().remove(PREF_RATE_BEFORE_HVS).apply();
+            L2hcFeature.setRatePreference(base);
+            L2hcFeature.log("stage=l2hc_rate hvs_restore_prev_hz=" + base
+                    + " reason=migrate_legacy");
+        }
+        boolean holdTarget = enabled && isActiveTarget(host);
+        int nativeHz = holdTarget ? 48000 : L2hcFeature.savedRateHz();
+        L2hcFeature.setNativeRateOnly(nativeHz);
+        L2hcFeature.log("stage=l2hc_rate hvs_sync_restore native_hz=" + nativeHz
+                + " hold_target=" + holdTarget + " enabled=" + enabled);
+    }
+
+    /** 目标耳机连接后只在它是当前 active 设备时把运行时速率切到 48k 并纠正。 */
+    static void onTargetConnected(BluetoothHost host, BluetoothDevice device) {
+        if (!HvsController.isEnabled() || !HvsController.isTargetDevice(device)) return;
+        if (!isActiveTarget(host)) {
+            L2hcFeature.log("stage=l2hc_rate hvs_target_connected_not_active addr="
+                    + device.getAddress());
+            return;
+        }
+        enforce(host, "target_connected");
+    }
+
+    /** 目标耳机断开后运行时回落到用户基础速率，避免其他 L2HC 设备被留在 48k。 */
+    static void onTargetDisconnected() {
+        int base = L2hcFeature.savedRateHz();
+        L2hcFeature.setNativeRateOnly(base);
+        L2hcFeature.log("stage=l2hc_rate hvs_target_disconnected native_hz=" + base);
     }
 
     static void enforce(BluetoothHost host, String reason) {
-        saveBeforeHvs();
-        if (L2hcFeature.savedRateHz() != 48000) L2hcFeature.setRatePreference(48000);
         if (host == null) return;
         try {
             BluetoothDevice device = host.activeDevice();
-            if (device == null) return;
+            if (device == null || !HvsController.isTargetDevice(device)) {
+                L2hcFeature.log("stage=l2hc_rate hvs_rate_skip_non_target reason=" + reason);
+                return;
+            }
+            L2hcFeature.setNativeRateOnly(48000);
             BluetoothCodecStatus status = host.codecStatus(device);
             BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
             if (current == null || !L2hcFeature.CODEC.matches(current)) return;
@@ -63,24 +95,22 @@ final class HvsRateGuard {
     }
 
     static void restore(BluetoothHost host, String reason) {
-        SharedPreferences current = L2hcFeature.prefs;
-        if (current == null || !current.contains(PREF_RATE_BEFORE_HVS)) return;
-        int restoreHz = current.getInt(PREF_RATE_BEFORE_HVS, 0);
-        current.edit().remove(PREF_RATE_BEFORE_HVS).apply();
-        L2hcFeature.setRatePreference(restoreHz);
-        L2hcFeature.log("stage=l2hc_rate hvs_restore_prev_hz=" + restoreHz + " reason=" + reason);
-        if (host == null || restoreHz == 0) return;
+        int base = L2hcFeature.savedRateHz();
+        L2hcFeature.setNativeRateOnly(base);
+        L2hcFeature.log("stage=l2hc_rate hvs_restore_base native_hz=" + base
+                + " reason=" + reason);
+        if (host == null || base == 0) return;
         try {
             BluetoothDevice device = host.activeDevice();
-            if (device == null) return;
+            if (device == null || !HvsController.isTargetDevice(device)) return;
             BluetoothCodecStatus status = host.codecStatus(device);
             BluetoothCodecConfig cfg = status == null ? null : status.getCodecConfig();
             if (cfg == null || !L2hcFeature.CODEC.matches(cfg)) return;
             int currentHz = L2hcFeature.highestRateHz(cfg.getSampleRate());
-            if (currentHz == restoreHz) return;
-            boolean forced = L2hcFeature.forceRateHz(host, device, status, restoreHz);
+            if (currentHz == base) return;
+            boolean forced = L2hcFeature.forceRateHz(host, device, status, base);
             L2hcFeature.log("stage=l2hc_rate hvs_restore_force addr=" + device.getAddress()
-                    + " from=" + currentHz + " to=" + restoreHz + " forced=" + forced
+                    + " from=" + currentHz + " to=" + base + " forced=" + forced
                     + " reason=" + reason);
         } catch (Throwable error) {
             L2hcFeature.log("stage=l2hc_rate hvs_restore_error=" + error + " reason=" + reason);
@@ -91,7 +121,7 @@ final class HvsRateGuard {
     static boolean handleHvsRate(BluetoothHost host, BluetoothDevice device,
                                  BluetoothCodecStatus status, int rate, int chosenHz, int request) {
         if (!HvsController.isEnabled() || !HvsController.isTargetDevice(device)) return false;
-        if (L2hcFeature.savedRateHz() != 48000) L2hcFeature.setRatePreference(48000);
+        L2hcFeature.setNativeRateOnly(48000);
         if (chosenHz == 48000) {
             L2hcFeature.rateCorrectTries.remove(device.getAddress());
             L2hcFeature.log("stage=l2hc_rate hvs_keep_48k request=" + request + " rate=" + rate);

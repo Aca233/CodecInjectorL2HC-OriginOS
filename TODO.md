@@ -10,6 +10,60 @@
 > 优先级：**P0** = PR 合入阻塞项（reviewer 明确不放行）；**P1** = 合入前应补的护栏；**P2** = 后续清理。
 > 勾选框留空即未完成；做完把 `[ ]` 改成 `[x]` 并在括号里写验证方式。
 
+---
+
+## space 分支 HVS 收尾待办（2026-12-24，极昼D）
+
+> 当前优先；下方 P0/P1 为历史 PR review 条目，暂不混做。所有条目单独提交、可单独回滚，不触碰 SSC、AAC-ELD 代码。
+
+### 质量重构 HVS-Q
+
+> 方案见 `docs/hvs-quality-refactor-plan.md`。本组不改 HVS 协议/四元数/room 映射/Hiecho scene。
+
+- [ ] **HVS-Q1 状态所有权统一（Phase 1，主要改动）**
+  - 蓝牙进程 `HvsController`/`HvsImuController` 成为唯一决策源；SmartAudio 删除本地 `HvsImuPolicy`、Follow/Stop/recenter 决策和 IMU 重试，只保留 UI + SPP 代理 + 无状态拆帧/转帧。
+  - 蓝牙进程新增 `HvsSppRouter`（MBB 直连 / SmartAudio 代理），TX/RX 带 `epoch + txId`；owner 切换、重连、目标变化时 `epoch++` 并清旧 pending。
+  - 验证：SmartAudio 持有 SPP、被杀/重开/让权、MBB 接管、双连 SSC+L2HC 下，一次 Follow 序列只有一个发送方；暂停 <1900ms 保持、>=1900ms 重置原点不回归；新增 router/epoch 单测。
+
+- [ ] **HVS-Q2 文件拆分（Phase 2，纯重构）**
+  - `HuaweiSmartAudioBridge` 拆为 UI hooks / SPP proxy / notifications / 装配（目标 ≤300 行）；`L2hcMbbSpatial` 拆为 `HvsMbbClient` + `HvsPlaybackMonitor`，状态交给 `HvsImuController`。
+  - 验证：HVS-Q1 验收项全部重跑；无 hook/反射签名行为变化；无新增编译/lint 警告。
+
+- [ ] **HVS-Q3 native room 预缓存（Phase 3）**
+  - `hvs_stage.cpp` 初始化时由控制线程一次性缓存 25 个 `room_XX.bin`（约 365 KiB），`ensure_room_locked()`/`recenter()`/`set_room()` 不再在 `g_lock` 内读文件；任一 room 缺失保持 fail-closed。
+  - 验证：静态检查 `g_lock` 路径无文件 I/O；播放中连续切 room 0..24 无 `out_underflow`/`setpara_failed`/崩溃；资产缺失仍触发故障通知。
+
+- [ ] **HVS-Q4（P2）HVS 目标设备更换入口**
+  - 提供清除/重新登记目标的受控入口，保持“不抢占已登记目标、不误发 SSC/ALED”。
+
+- [ ] **HVS-Q5（P2）轮询优化评估**
+  - 评估 HVS 开启时 200ms 播放监测与 track 线程 300ms 唤醒能否安全降频/事件化；无实测收益前不改。
+
+### 官方行为对齐 HVS-A
+
+> 依赖 HVS-Q1（状态收口到蓝牙进程）后实施，避免在旧双状态机上改两遍；A1/A2 共享 A7 发送 helper 但保持独立真机验证。
+> 已确认不对齐、不列入待办：手机侧 HVS recenter 保留（FreeClip2 暂停恢复需要）；`SetPara` 不改成每块调用（仅服务动态 3DA 元数据，静态配置无收益）。
+
+- [ ] **HVS-A1 单耳/非双耳停止与恢复对齐**
+  - 官方仅在本地清 `imuMode=0`，不发物理 `2B 58 00`；恢复双耳后立即 Follow，无 800ms 强制同步。
+  - 当前模块保留物理 `2B58 00` + `scheduleSppForceSync("wear_both")` + 800ms 延迟，是此前 FreeClip2 单耳切双耳不恢复的规避。
+  - 验证：单耳/摘耳/回戴/暂停恢复各 3 次，确认无 800ms 迟滞、无重复 Follow；A/B 若出现单耳切双耳不恢复，保留可回退开关并记录触发条件。
+
+- [ ] **HVS-A2 A7 握手格式对齐官方短帧**
+  - 官方 AAM16 仅回 5 字节短帧 `2B A7 01 01 <state>`；当前默认发 16 字节 `2B A7 ... 02 01 major 03 01 minor`（OS TLV），且历史上该 TLV 从未解决过 2B59 缺失（真正原因是 2B59 走 HID）。
+  - 改为默认短帧；`2B 5A` 查询保留；OS TLV 仅作为 debug 对比开关，不再默认发送；A1/A2 共用同一个状态同步 helper。
+  - 验证：短帧下 `2B A7` 查询/同步正常、耳机回复正常、头追（HID 2B59）无回归；真机日志确认 TX 为 5 字节短帧。
+
+- [ ] **HVS-A3 `2B59 order==-1` 异常处理对齐**
+  - 官方首次异常注销监听并只发 `2B 58 00`，不直接写 identity、不关闭 SPP。
+  - 当前 HID hook 直接写 identity 后等恢复，MBB 路径仍 `stopTrackingInternal(true)` 关 SPP，三条链路不一致。
+  - 改为统一语义：首次异常不写 identity、不因单帧异常关 SPP，仅停止本轮跟踪并保留后续恢复；HID 路径也遵循同一状态机。
+  - 验证：注入/抓包 `order=-1` 单帧与连续帧，确认无 identity 写入、SPP 不关闭、后续有效帧可恢复；`HvsImuPolicyTest` 补用例。
+
+- [ ] **HVS-A4 `2B25` 佩戴门控对齐**
+  - 官方启动 Follow 前要求 `U0==1` 且双耳佩戴；当前 SmartAudio bridge 仅收到 `2B25` 时更新 wear，MBB 路径不解析 `2B25`。
+  - 统一解析 `2B25`（MBB 与 SmartAudio 代理同一入口），启动/恢复 Follow 前明确非双耳才阻止；佩戴状态未知时保持现行为，不误拦截。
+  - 验证：单耳、双耳、未知状态三组下发/上报场景；`2B25` 单测覆盖单耳/双耳/非法长度。
 ## 不可违反的项目约定
 
 - **方案 3（接受 AAC 降级 / 一直 AAC）永久屏蔽**，不作为候选方案讨论或实施。
@@ -159,16 +213,6 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
 - [ ] `stack.cpp` 硬编码 `/apex/com.android.bt/lib64/libbluetooth_jni.so` 与 `+0x1fe`/`+0x8e4`
       偏移（R2 收紧后仍存在），Android 16 支持需单独处理。
 - [ ] 本机无 host `clang++`，`scripts/host-tests.sh` 跑不了（装 clang 或适配 NDK 交叉编译）。
-
-## space 分支待办（HVS / L2HC）
-
-- [ ] **平滑 L2HC 发包节拍，消除“每几秒断一下”**（2026-12-23，真机 btsnoop 证据）
-  - 现象：HVS 开启并播放时，耳机每隔几秒出现一次瞬间断音；蓝牙未断连、无 A2DP suspend/start，RTP sequence 连续无丢包。
-  - 证据（`G:\DB\CodecInjector\.cache\test-runs\btsnoop_latest.log`）：A2DP 3433 包 / 34.3s，平均 100.03 包/s；发送间隔 p50=10ms、p90=10.9ms、**p99=22.5ms、max=46.5ms**；>15ms 共 141 次，>25ms 共 21 次。HCI 呈“空 30~46ms → 连续 3~6ms 补发数帧”的节奏，与 `l2hc_interface.cpp` 的 monotonic pacing catch-up（单次回调最多补 4 帧）及 `pacing` 日志 `catchup_frames` 持续增长一致；`Number Of Completed Packets` 事件随补发包到达，不是 AudioFlinger 周期性 underrun（仅 15:08:50、15:12:18 随网易云 192k 轨道重建出现）。
-  - 根因：Android 17 A2DP enqueue 回调约 92Hz 且有 19ms 空档；当前 pacer 只保证平均 100 帧/秒，但补帧形成突发包 + 之后 20~46ms 空档，HVS 低延迟模式（Hiecho scene 17）下耳机 jitter buffer 被抽空。
-  - 方向：把编码/发送与抖动回调解耦，改为小队列平滑发送（例如 2 帧 lookahead / 独立 10ms 发送节拍），避免单次回调突发补帧；保留现有 100ms 长停顿重锚定保护。需单变量改动并真机抓 btsnoop 对比 p99/max 间隔与听感。
-  - 验收：btsnoop 中 A2DP 发送间隔 >25ms 基本归零（或显著降低），RTP sequence 连续；用户听感无周期性瞬断；HVS 开关、跟随/固定模式、暂停/恢复与 48k 保持不回归。
-  - 进展（2026-12-23）：l2hc_interface.cpp 已加 2 帧 lookahead + 四舍五入补帧；真机稳态 20s 内 >15ms 6 次（原约 4.1 次/秒）、>25ms 1 次、p99 10.45ms、max 33.1ms；已安装待用户听感确认。
 
 ---
 ---

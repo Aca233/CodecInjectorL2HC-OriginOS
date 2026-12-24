@@ -52,10 +52,21 @@ final class L2hcNative {
 
     // ---- 高清空间音频 HVS 1.5（极昼D） ----
     static native void nativeSetHvsEnabled(boolean enabled);
+    /** HVS 目标耳机地址（6 字节，与 getAddress() 显示的段顺序一致），传 null 清除。 */
+    static native void nativeSetHvsTargetAddr(byte[] mac);
     static native void nativeSetHvsMode(int mode);
     static native void nativeSetHvsRoom(int room);
     static native void nativeSetHvsQuaternion(float w, float x, float y, float z);
     static native String nativeHvsStatus();
+    /** 实际 HVS 渲染是否启用（请求开启但 fail-closed 时为 false，极昼D）。 */
+    static native boolean nativeHvsActive();
+    /** HVS fail-closed 故障码：0=正常，1=LIB_UNAVAILABLE，2=ASSET_MISSING，3=ROOM_SIZE_BAD，4=SETPARA_FAILED，5=INIT_FAILED（极昼D）。 */
+    static native int nativeHvsFault();
+    static native String nativeHvsFaultName();
+    /** HVS 当前资产来源：0=无，1=外置，2=内置（极昼D）。 */
+    static native int nativeHvsSource();
+    /** 对内置 HVS 资产目录/文件执行 restorecon（失败返回非 0，极昼D）。 */
+    static native int nativeHvsRestorecon(String path);
 
     /**
      * 发送 Hiecho AudioMgmt 场景请求（msgid 2）：17=GAME，官方空间低延迟模式

@@ -153,7 +153,8 @@ public final class L2hcFeature implements CodecFeature {
                 log("stage=codec_select veto=1 reason=same_codec index=" + index);
                 return true;
             }
-            if (HvsController.isEnabled() && CODEC.matches(current)) {
+            if (HvsController.isEnabled() && HvsController.isTargetDevice(device)
+                    && CODEC.matches(current)) {
                 log("stage=codec_select veto=1 reason=hvs_needs_l2hc index=" + index);
                 return true;
             }
@@ -407,7 +408,7 @@ public final class L2hcFeature implements CodecFeature {
                                 + " cur=" + cur + " addr=" + device.getAddress());
                     // 栈还没准备好（L2HC 不可选 / 强制 SBC 还在）时不动作。
                     if (!sel || !hasMandatory(status)) return;
-                    int prefHz = savedRateHz();
+                    int prefHz = HvsRateGuard.effectiveRateHz(device);
                     final boolean firstTime = prefHz == 0;
                     if (firstTime) {
                         // 首次无用户偏好：按耳机声明的最高档设默认并持久化，
@@ -431,7 +432,7 @@ public final class L2hcFeature implements CodecFeature {
                                 // 采样率完全交给 switch/纠偏/首次默认，避免与用户切换竞态——
                                 // autoSelect 写采样率曾导致切48k被写回96k（21:13 实测）。
                                 // 按 AOSP 恒写框架偏好让 MIUI 显示 L2HC，采样率用偏好值。
-                                int selectedBit = sampleRateBit(savedRateHz());
+                                int selectedBit = sampleRateBit(HvsRateGuard.effectiveRateHz(device));
                                 BluetoothCodecConfig selected = null;
                                 for (BluetoothCodecConfig candidate : live.getCodecsSelectableCapabilities()) {
                                     if (CODEC.matches(candidate)) { selected = candidate; break; }
@@ -446,7 +447,7 @@ public final class L2hcFeature implements CodecFeature {
                                 // 高清空间音频依赖 L2HC；只对 HVS 目标设备做 A2DP 干净重连修复，
                                 // 其他设备仍走尊重耳机协商分支（极昼D）。
                                 if (HvsLinkGuard.tryRepairToL2hc(host, device, live,
-                                        savedRateHz(), reason)) {
+                                        HvsRateGuard.effectiveRateHz(device), reason)) {
                                     return;
                                 } else {
                                     // 尊重耳机抢跑结果：当前非 L2HC（用户关了 L2HC 开关），不强切。
@@ -640,6 +641,11 @@ public final class L2hcFeature implements CodecFeature {
         log("stage=l2hc_rate applied_hz=" + rateHz + " persisted=" + (current != null));
     }
 
+    /** 仅设置运行时 native 速率，不改持久化用户偏好（HVS 目标设备 48k 隔离用，极昼D）。 */
+    static void setNativeRateOnly(int rateHz) {
+        L2hcNative.nativeSetRateHz(rateHz);
+    }
+
     /** 读取采样率偏好（Hz）；0=未设置。优先用内存缓存，堵住 apply() 异步窗口。 */
     static int savedRateHz() {
         if (rateHzCache >= 0) return rateHzCache;
@@ -785,7 +791,7 @@ public final class L2hcFeature implements CodecFeature {
                 int requestedHz = rateHzFromRequest(request);
                 boolean explicitRequest = requestedHz != 0;
                 final String addr = device.getAddress();
-                int preferHz = savedRateHz();
+                int preferHz = HvsRateGuard.effectiveRateHz(device);
                 log("stage=l2hc_rate observe request=" + request + " rate=" + rate
                         + " chosen_hz=" + chosenHz + " prefer_hz=" + preferHz
                         + " write=" + explicitRequest);

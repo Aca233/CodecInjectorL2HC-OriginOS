@@ -6,6 +6,7 @@ android {
     namespace "io.github.wxxsfxyzm.codecinjector.l2hc"
     compileSdk 37
     defaultConfig { minSdk 37 }
+    buildFeatures { buildConfig true }
 }
 
 dependencies {

@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:allowBackup="false"
+        android:label="CodecInjector Probe"
+        android:description="@string/probe_module_description"
+        android:hasCode="true" />
+</manifest>

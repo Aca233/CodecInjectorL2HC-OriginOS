@@ -13,6 +13,10 @@ namespace hvs {
 // 总开关：关闭时完全旁路，不加载库/资产，不影响现有 L2HC 2.0。
 void set_enabled(bool enabled);
 bool enabled();
+// fail-closed 故障码/名称与当前资产来源（0=无，1=外置，2=内置）；供 JNI/UI 诊断（极昼D）。
+int fault();
+const char* fault_name();
+int source();
 
 // HVS 模式：1=跟随耳机 IMU，2=固定（identity 四元数）。
 void set_mode(int mode);

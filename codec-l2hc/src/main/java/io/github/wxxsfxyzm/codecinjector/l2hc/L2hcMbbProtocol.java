@@ -128,18 +128,6 @@ public final class L2hcMbbProtocol {
         return buildFrame(cmd, tlv);
     }
 
-    /** 2B B4 16 01 00：查询独立空间音频（feature 24）能力。 */
-    public static byte[] independentAbilityQuery() {
-        return buildFrame(CMD_ABILITY_QUERY, new byte[]{0x16, 0x01, 0x00});
-    }
-
-    /** 2B B4 01 01 18 02 00 03 00：查询独立空间音频状态（24=0x18）。 */
-    public static byte[] independentStatusQuery() {
-        return buildFrame(CMD_ABILITY_QUERY, new byte[]{
-                0x01, 0x01, (byte) INDEPENDENT_SPATIAL_FEATURE,
-                0x02, 0x00, 0x03, 0x00
-        });
-    }
 
     /** 2B B4 01 01 18 02 01 &lt;mode&gt;：设置独立空间音频模式 0=关 1=跟随 2=固定。 */
     public static byte[] independentSetMode(int mode) {
@@ -149,13 +137,6 @@ public final class L2hcMbbProtocol {
         });
     }
 
-    /** 2B B4 01 01 18 03 01 &lt;room&gt;：设置独立空间音频声场 0..3。 */
-    public static byte[] independentSetRoom(int room) {
-        return buildFrame(CMD_ABILITY_QUERY, new byte[]{
-                0x01, 0x01, (byte) INDEPENDENT_SPATIAL_FEATURE,
-                0x03, 0x01, (byte) (room & 0xFF)
-        });
-    }
 
     public static final class Tlv {
         public final int type;
@@ -241,7 +222,11 @@ public final class L2hcMbbProtocol {
             this.f3 = f3;
         }
 
-        /** 映射到 HVS 的四元数 {w,x,y,z} = {f0, f2, -f3, -f1}。 */
+        /**
+         * 映射到 HVS 的四元数 {w,x,y,z} = {f0, f2, -f3, -f1}（极昼D）。
+         * 对齐官方 AAM16 SpatialAudioApi.c0；Mate80 Pro ODM 的 HVS 1.5 库
+         * 需搭配同固件 ODM 6.3 配置（v6.4 云配置会让低头 f2>0 响度变大）。
+         */
         public float[] toHvsQuaternion() {
             return new float[]{f0, f2, -f3, -f1};
         }

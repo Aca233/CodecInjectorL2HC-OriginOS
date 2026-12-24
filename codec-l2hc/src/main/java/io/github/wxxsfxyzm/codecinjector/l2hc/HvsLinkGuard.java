@@ -5,7 +5,9 @@ import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothDevice;
+import android.os.Message;
 import android.os.SystemClock;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.Set;
@@ -54,23 +56,12 @@ final class HvsLinkGuard {
                             io.github.libxposed.api.XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
-                        boolean audio = false;
-                        try {
-                            BluetoothClass clazz = device != null ? device.getBluetoothClass() : null;
-                            audio = clazz != null
-                                    && clazz.getMajorDeviceClass()
-                                    == BluetoothClass.Device.Major.AUDIO_VIDEO;
-                        } catch (Throwable ignored) {
-                        }
                         String addr = device != null
                                 ? HvsTargets.normalizeAddr(device.getAddress()) : null;
-                        boolean isTarget = HvsController.targetAddr() != null
-                                ? HvsController.isTargetAddr(addr)
-                                : HvsTargets.isHuaweiHvsCandidate(device);
-                        if (audio && isTarget) {
-                            if (HvsController.targetAddr() == null) {
-                                HvsController.rememberTarget(device, "hid_guard");
-                            }
+                        // 只拦截已登记的 HVS 目标；不能用宽泛 AUDIO_VIDEO / 华为候选兜底，
+                        // 否则单连 SSC 或其他耳机也会被拦掉手机侧 HID 连接（极昼D）。
+                        boolean isTarget = HvsController.isTargetAddr(addr);
+                        if (isTarget) {
                             L2hcFeature.log("stage=hvs_hid_guard event=skip_phone_connect addr="
                                     + addr + " hvs=" + HvsController.isEnabled()
                                     + " name=" + HvsTargets.safeDeviceName(device));
@@ -78,6 +69,34 @@ final class HvsLinkGuard {
                         }
                         return chain.proceed();
                     });
+            final Class<?> hidClass = cls;
+            Method stateChanged = null;
+            for (Method candidate : cls.getDeclaredMethods()) {
+                if (candidate.getName().equals("handleMessageConnectStateChanged")) {
+                    Class<?>[] params = candidate.getParameterTypes();
+                    if (params.length == 1 && params[0] == Message.class) {
+                        stateChanged = candidate;
+                        break;
+                    }
+                }
+            }
+            if (stateChanged != null) {
+                host.xposed.hook(stateChanged).setExceptionMode(
+                                io.github.libxposed.api.XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            try {
+                                seedHidInputDevice(chain.getThisObject(), hidClass,
+                                        (Message) chain.getArg(0));
+                            } catch (Throwable error) {
+                                L2hcFeature.log("stage=hvs_hid_guard event=seed_input_device_error error="
+                                        + error);
+                            }
+                            return chain.proceed();
+                        });
+                L2hcFeature.log("stage=hvs_hid_guard state_guard=1");
+            } else {
+                L2hcFeature.log("stage=hvs_hid_guard event=state_method_missing");
+            }
             L2hcFeature.log("stage=hvs_hid_guard installed=1");
         } catch (Throwable error) {
             L2hcFeature.log("stage=hvs_hid_guard event=install_error error=" + error);
@@ -156,28 +175,59 @@ final class HvsLinkGuard {
         }, 800);
     }
 
-    static void testReconnect(BluetoothHost host) {
+    /**
+     * btif_hh_connect 的 resume 路径会让 native 回调 connection_state_cb(state=1/2)，
+     * 但 Java HidHostService 的 mInputDevices 里没有目标耳机的 InputDevice，
+     * 会打印 "Disconnect and unknown inputDevice" 并立刻 nativeDisconnect 把 HID 通道关掉。
+     * 在原始 handleMessageConnectStateChanged 执行前为目标耳机补建 InputDevice，
+     * 让正常状态机处理 CONNECTING/CONNECTED（极昼D）。
+     */
+    private static void seedHidInputDevice(Object service, Class<?> cls, Message message) {
+        if (service == null || message == null || !(message.obj instanceof byte[])) return;
+        final int state = message.arg2;
+        if (state != 1 && state != 2) return;
+        Object adapterService = invokeMethod(service, "getAdapterService", new Class<?>[0], new Object[0]);
+        if (adapterService == null) return;
+        BluetoothDevice device = null;
         try {
-            BluetoothDevice dev = host.activeDevice();
-            if (dev == null) return;
-            BluetoothCodecStatus st = host.codecStatus(dev);
-            BluetoothCodecConfig cfg = null;
-            if (st != null) {
-                for (BluetoothCodecConfig candidate : st.getCodecsSelectableCapabilities()) {
-                    if (L2hcFeature.CODEC.matches(candidate)) {
-                        cfg = BluetoothHost.codecConfig(candidate,
-                                L2hcFeature.sampleRateBit(L2hcFeature.savedRateHz()));
-                        break;
-                    }
-                }
-            }
-            repairPending.add(dev.getAddress());
-            if (cfg != null) repairConfig.put(dev.getAddress(), cfg);
-            host.disconnectA2dp(dev);
-            L2hcFeature.log("stage=hvs_control event=repair_test disconnect_sent addr="
-                    + dev.getAddress() + " cfg=" + (cfg != null));
-        } catch (Throwable error) {
-            L2hcFeature.log("stage=hvs_control event=repair_test_error=" + error);
+            Object result = invokeMethod(adapterService, "getDeviceFromByte",
+                    new Class<?>[]{byte[].class}, new Object[]{message.obj});
+            if (result instanceof BluetoothDevice) device = (BluetoothDevice) result;
+        } catch (Throwable ignored) {
         }
+        if (device == null) return;
+        String addr = HvsTargets.normalizeAddr(device.getAddress());
+        String target = HvsController.targetAddr();
+        if (target == null || addr == null || !target.equalsIgnoreCase(addr)) return;
+        try {
+            Field field = cls.getDeclaredField("mInputDevices");
+            field.setAccessible(true);
+            Object mapObj = field.get(service);
+            if (!(mapObj instanceof Map)) return;
+            Map<?, ?> map = (Map<?, ?>) mapObj;
+            if (map.containsKey(device)) return;
+            invokeMethod(service, "getOrCreateInputDevice",
+                    new Class<?>[]{BluetoothDevice.class}, new Object[]{device});
+            L2hcFeature.log("stage=hvs_hid_guard event=seed_input_device addr=" + addr
+                    + " state=" + state);
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=hvs_hid_guard event=seed_input_device_error error=" + error);
+        }
+    }
+
+    private static Object invokeMethod(Object target, String name, Class<?>[] params, Object[] args) {
+        Class<?> c = target.getClass();
+        while (c != null) {
+            try {
+                Method method = c.getDeclaredMethod(name, params);
+                method.setAccessible(true);
+                return method.invoke(target, args);
+            } catch (NoSuchMethodException e) {
+                c = c.getSuperclass();
+            } catch (Throwable e) {
+                return null;
+            }
+        }
+        return null;
     }
 }

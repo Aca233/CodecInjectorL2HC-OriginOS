@@ -8,7 +8,23 @@ import io.github.wxxsfxyzm.codecinjector.core.BluetoothHost;
 
 /** HVS 目标设备地址、产品名与 L2HC 状态判断（极昼D）。 */
 final class HvsTargets {
+    // debug-only：把指定 MAC 伪装成华为候选名，用于无第二副华为耳机时验证目标锁定（极昼D）。
+    private static volatile String debugCandidateAddr;
+    private static volatile String debugCandidateName;
+
     private HvsTargets() {
+    }
+
+    static void setDebugCandidateOverride(String addr, String name) {
+        if (!BuildConfig.DEBUG) return;
+        String normalized = normalizeAddr(addr);
+        if (normalized == null || name == null || name.trim().isEmpty()) {
+            debugCandidateAddr = null;
+            debugCandidateName = null;
+            return;
+        }
+        debugCandidateAddr = normalized;
+        debugCandidateName = name.trim();
     }
 
     static String normalizeAddr(String addr) {
@@ -36,14 +52,21 @@ final class HvsTargets {
     }
 
     static boolean isHuaweiHvsCandidate(BluetoothDevice device) {
-        return HvsRoomMapper.wearingModeForProductName(safeDeviceName(device)) >= 0;
+        if (device == null) return false;
+        String name = safeDeviceName(device);
+        if (BuildConfig.DEBUG) {
+            String override = debugCandidateName;
+            if (override != null && isTargetAddr(device.getAddress(), debugCandidateAddr)) {
+                L2hcFeature.log("stage=hvs_debug event=candidate_override_used addr="
+                        + normalizeAddr(device.getAddress()) + " name=" + override);
+                name = override;
+            }
+        }
+        return HvsRoomMapper.wearingModeForProductName(name) >= 0;
     }
 
     static boolean isTargetDevice(BluetoothDevice device, String targetAddr) {
-        if (device == null) return false;
-        String addr = normalizeAddr(device.getAddress());
-        if (targetAddr != null) return targetAddr.equalsIgnoreCase(addr);
-        return isHuaweiHvsCandidate(device);
+        return device != null && isTargetAddr(device.getAddress(), targetAddr);
     }
 
     static boolean isTargetAddr(String addr, String targetAddr) {

@@ -1,8 +1,10 @@
 // 作者：LostMyMind
 #include <jni.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #include <stdio.h>
 
+#include "hvs_hid_hook.h"
 #include "hvs_stage.h"
 #include "l2c_echo_hook.h"
 #include "l2hc_codec_state.h"
@@ -110,12 +112,72 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsQuaternion(
 
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jstring JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsStatus(JNIEnv* env, jclass) {
-    char buf[96];
-    snprintf(buf, sizeof(buf), "enabled=%d mode=%d room=%d",
-             l2hc::hvs::enabled() ? 1 : 0, l2hc::hvs::mode(), l2hc::hvs::room());
+    char buf[160];
+    snprintf(buf, sizeof(buf), "enabled=%d mode=%d room=%d fault=%d(%s) source=%d",
+             l2hc::hvs::enabled() ? 1 : 0, l2hc::hvs::mode(), l2hc::hvs::room(),
+             l2hc::hvs::fault(), l2hc::hvs::fault_name(), l2hc::hvs::source());
     return env->NewStringUTF(buf);
 }
 
+// 实际渲染是否已启用（Java 请求开启但 fail-closed 时为 false，极昼D）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jboolean JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsActive(JNIEnv*, jclass) {
+    return l2hc::hvs::enabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+// HVS fail-closed 故障码/名称/资产来源（极昼D）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsFault(JNIEnv*, jclass) {
+    return static_cast<jint>(l2hc::hvs::fault());
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jstring JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsFaultName(JNIEnv* env, jclass) {
+    return env->NewStringUTF(l2hc::hvs::fault_name());
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsSource(JNIEnv*, jclass) {
+    return static_cast<jint>(l2hc::hvs::source());
+}
+
+// 内置 HVS 资产释放后恢复 SELinux 标签（selinux_android_restorecon，失败仅记录，极昼D）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsRestorecon(
+        JNIEnv* env, jclass, jstring jpath) {
+    if (!env || !jpath) return -1;
+    const char* path = env->GetStringUTFChars(jpath, nullptr);
+    if (!path) return -1;
+    int rc = -1;
+    void* selinux = dlopen("libselinux.so", RTLD_NOW | RTLD_LOCAL);
+    if (selinux) {
+        using RestoreconFn = int (*)(const char*, unsigned int);
+        auto fn = reinterpret_cast<RestoreconFn>(
+                dlsym(selinux, "selinux_android_restorecon"));
+        if (!fn) fn = reinterpret_cast<RestoreconFn>(dlsym(selinux, "restorecon"));
+        if (fn) {
+            // SELINUX_ANDROID_RESTORECON_RECURSE = 1
+            rc = fn(path, 1u);
+        }
+        dlclose(selinux);
+    }
+    env->ReleaseStringUTFChars(jpath, path);
+    return static_cast<jint>(rc);
+}
+
+// 设置 HVS 目标耳机地址，供 native HID 链路把目标耳机的 incoming HID 连接
+// 引导到 btif_hh 正常 resume 流程（极昼D）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsTargetAddr(
+        JNIEnv* env, jclass, jbyteArray mac) {
+    if (!mac || env->GetArrayLength(mac) != 6) {
+        l2hc::hvs_hid::set_target_addr(nullptr);
+        return;
+    }
+    jbyte raw[6];
+    env->GetByteArrayRegion(mac, 0, 6, raw);
+    l2hc::hvs_hid::set_target_addr(reinterpret_cast<const uint8_t*>(raw));
+}
 // 暂停后重新 Follow 时调用：重置 HVS 算法内部姿态状态（极昼D）。
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jboolean JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsRecenter(JNIEnv*, jclass) {

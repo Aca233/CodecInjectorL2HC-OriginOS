@@ -22,6 +22,7 @@ final class HvsController {
     private static final String PREF_HVS_WEAR_MODE = "hvs_wear_mode";
     private static final String PREF_HVS_WEAR_MANUAL = "hvs_wear_manual";
     private static final String PREF_HVS_TARGET_ADDR = "hvs_target_addr";
+    private static final String PREF_HVS_FAULT = "hvs_fault";
 
     // 0=关闭，1=跟随头动，2=固定；与 native / L2hcMbbSpatial 的 HVS 模式编码一致。
     static volatile boolean hvsEnabled;
@@ -32,6 +33,7 @@ final class HvsController {
     private static volatile boolean hvsWearManual;
     private static volatile String hvsTargetAddr;
     private static volatile boolean hvsTargetConnected;
+    private static volatile int hvsFault;
     private static long imuProxyCount;
 
     private HvsController() {
@@ -59,6 +61,7 @@ final class HvsController {
                 return null;
             }
         });
+        HvsAssetInstaller.ensureInstalled(host.context);
         restore(host, prefs);
         registerConnectionListener(host);
         registerSmartAudioReceiver(host);
@@ -73,6 +76,7 @@ final class HvsController {
             if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
             hvsTargetAddr = HvsTargets.normalizeAddr(restored.getString(PREF_HVS_TARGET_ADDR, null));
             hvsTargetConnected = false;
+            hvsFault = restored.getInt(PREF_HVS_FAULT, 0);
             hvsWearManual = restored.getBoolean(PREF_HVS_WEAR_MANUAL, false);
             hvsWearMode = hvsWearManual
                     ? HvsRoomMapper.clampWearingMode(
@@ -89,8 +93,9 @@ final class HvsController {
             L2hcNative.nativeSetHvsEnabled(hvsEnabled);
             L2hcNative.nativeSetHvsMode(hvsMode);
             L2hcNative.nativeSetHvsRoom(hvsRoom);
+            refreshHvsFault("restore");
+            syncTargetAddrToNative();
             L2hcMbbSpatial.get().updateHvsState(hvsEnabled, hvsMode);
-            HvsRateGuard.syncRestoredRate(hvsEnabled);
             L2hcFeature.restoreSmartQualityPreference(restored);
             L2hcFeature.log("stage=smart_audio event=restored quality_pref="
                     + L2hcFeature.smartQualityPreferred
@@ -108,6 +113,7 @@ final class HvsController {
             hvsTargetConnected = true;
             L2hcMbbSpatial.get().onDeviceConnected(hvsTargetAddr);
         }
+        HvsRateGuard.syncRestoredRate(host, hvsEnabled);
     }
 
     private static void registerConnectionListener(final BluetoothHost host) {
@@ -117,8 +123,9 @@ final class HvsController {
             String addr = HvsTargets.normalizeAddr(device.getAddress());
             if (state == BluetoothProfile.STATE_CONNECTED) {
                 boolean candidate = HvsTargets.isHuaweiHvsCandidate(device);
+                // 已有目标地址时绝不因目标离线而被其他华为耳机抢占；仅在首次未登记目标时采纳候选（极昼D）。
                 boolean target = addr != null && (addr.equalsIgnoreCase(hvsTargetAddr)
-                        || (candidate && (hvsTargetAddr == null || !hvsTargetConnected)));
+                        || (candidate && hvsTargetAddr == null));
                 if (!target) {
                     L2hcFeature.log("stage=hvs_control event=skip_non_target_connected addr=" + addr
                             + " name=" + HvsTargets.safeDeviceName(device));
@@ -130,6 +137,7 @@ final class HvsController {
                 hvsTargetConnected = true;
                 mbb.onDeviceConnected(addr);
                 if (hvsEnabled) {
+                    HvsRateGuard.onTargetConnected(host, device);
                     // Bluetooth 重启后持久化的 HVS 仍开启时，等 A2DP/echo 握手完成再补发一次 scene。
                     host.handler.postDelayed(() -> {
                         if (hvsEnabled && hvsTargetConnected
@@ -149,7 +157,10 @@ final class HvsController {
                     }
                 }
             } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
-                if (addr != null && isTargetAddr(addr)) hvsTargetConnected = false;
+                if (addr != null && isTargetAddr(addr)) {
+                    hvsTargetConnected = false;
+                    if (hvsEnabled) HvsRateGuard.onTargetDisconnected();
+                }
                 mbb.onDeviceDisconnected(device.getAddress());
             }
         });
@@ -229,6 +240,7 @@ final class HvsController {
         }, filter, null, host.handler, Context.RECEIVER_EXPORTED);
     }
 
+
     static boolean isEnabled() {
         return hvsEnabled;
     }
@@ -253,15 +265,45 @@ final class HvsController {
         if (device == null) return;
         String addr = HvsTargets.normalizeAddr(device.getAddress());
         if (addr == null) return;
-        if (!addr.equalsIgnoreCase(hvsTargetAddr)) {
+        if (hvsTargetAddr != null && !addr.equalsIgnoreCase(hvsTargetAddr)) {
+            // 目标已登记后锁定，目标离线时也不允许其他耳机覆盖（极昼D）。
+            L2hcFeature.log("stage=hvs_target event=skip_locked addr=" + addr
+                    + " target=" + hvsTargetAddr + " reason=" + reason);
+            return;
+        }
+        if (hvsTargetAddr == null) {
             hvsTargetAddr = addr;
             hvsTargetConnected = false;
             SharedPreferences current = L2hcFeature.prefs;
             if (current != null) {
                 current.edit().putString(PREF_HVS_TARGET_ADDR, addr).apply();
             }
+            syncTargetAddrToNative();
             L2hcFeature.log("stage=hvs_target event=set addr=" + addr + " reason=" + reason);
         }
+    }
+
+    /** 把目标耳机地址同步给 native HID 链路修复，仅在目标地址变化时调用（极昼D）。 */
+    private static void syncTargetAddrToNative() {
+        String addr = hvsTargetAddr;
+        if (addr == null) {
+            L2hcNative.nativeSetHvsTargetAddr(null);
+            return;
+        }
+        String[] parts = addr.split(":");
+        if (parts.length != 6) {
+            L2hcNative.nativeSetHvsTargetAddr(null);
+            return;
+        }
+        byte[] raw = new byte[6];
+        try {
+            for (int i = 0; i < 6; i++) {
+                raw[i] = (byte) Integer.parseInt(parts[i], 16);
+            }
+        } catch (Throwable ignored) {
+            raw = null;
+        }
+        L2hcNative.nativeSetHvsTargetAddr(raw);
     }
 
     static void onL2hcCurrent(BluetoothHost host, BluetoothDevice device) {
@@ -269,6 +311,11 @@ final class HvsController {
         // 连接回调时设备名偶尔尚未就绪导致连接监听跳过；L2HC 已协商成功时补登记目标，
         // 并补做 MBB 会话/场景重试，避免升级后首连 HVS 不生效（极昼D）。
         if (!HvsTargets.isHuaweiHvsCandidate(device)) return;
+        String addrNow = HvsTargets.normalizeAddr(device.getAddress());
+        if (hvsTargetAddr != null && !isTargetAddr(addrNow)) {
+            L2hcFeature.log("stage=hvs_control event=skip_non_target_l2hc addr=" + addrNow);
+            return; // 不抢占已登记目标
+        }
         if (hvsTargetAddr != null && hvsTargetConnected) return;
         rememberTarget(device, "l2hc_current");
         String targetNow = hvsTargetAddr;
@@ -288,8 +335,20 @@ final class HvsController {
         }
     }
 
+    static boolean isActuallyActive() {
+        try {
+            return hvsEnabled && L2hcNative.nativeHvsActive();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static void sendHiechoScene(BluetoothHost host, int scene, String reason) {
         try {
+            if (scene == 17 && !isActuallyActive()) {
+                reason = reason + "_hvs_fallback";
+                scene = 0;
+            }
             // Hiecho AudioMgmt 场景只发给已记录的 HVS 目标设备；不能退回 activeDevice，
             // 否则双连接或 HVS 状态残留时会把 scene 发到 SSC / AAC-ELD 设备的通道（极昼D）。
             String addr = hvsTargetAddr;
@@ -355,6 +414,7 @@ final class HvsController {
         }
         L2hcNative.nativeSetHvsEnabled(hvsEnabled);
         L2hcNative.nativeSetHvsMode(hvsMode);
+        refreshHvsFault(enable ? "spatial_enable" : "spatial_disable");
         // 官方 setLowLatencyMode 对 HVS 固定/跟随两种模式都开启，关闭 HVS 才恢复默认。
         sendHiechoScene(host, hvsEnabled ? 17 : 0, hvsEnabled ? "spatial_on" : "spatial_off");
         if (enable && (!wasEnabled || hvsMode != oldMode)) {
@@ -375,6 +435,7 @@ final class HvsController {
         }
         hvsRoom = room;
         L2hcNative.nativeSetHvsRoom(hvsRoom);
+        refreshHvsFault("room");
         SharedPreferences current = L2hcFeature.prefs;
         if (current != null) current.edit().putInt(PREF_HVS_ROOM, hvsRoom).apply();
         L2hcFeature.log("stage=hvs_room event=applied room_index=" + hvsRoom);
@@ -427,6 +488,7 @@ final class HvsController {
     static void sendSmartAudioState(Context ctx) {
         if (ctx == null) return;
         try {
+            refreshHvsFault("state");
             BroadcastOptions options = BroadcastOptions.makeBasic();
             options.setShareIdentityEnabled(true);
             Intent state = new Intent(HuaweiSmartAudioBridge.ACTION_STATE)
@@ -440,11 +502,41 @@ final class HvsController {
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_MODE, hvsMode)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, hvsUserRoom)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_STREAM_ACTIVE,
-                            L2hcMbbSpatial.get().isHvsStreamActive());
+                            L2hcMbbSpatial.get().isHvsStreamActive())
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_FAULT, hvsFault);
             ctx.sendBroadcast(state, null, options.toBundle());
         } catch (Throwable error) {
             L2hcFeature.log("stage=smart_audio event=state_send_error error=" + error);
         }
+    }
+
+    /** 读取 native fail-closed 故障码并持久化；变化时记日志，随后由 state 广播同步 SmartAudio（极昼D）。 */
+    static int refreshHvsFault(String reason) {
+        final int fault;
+        try {
+            fault = L2hcNative.nativeHvsFault();
+        } catch (Throwable error) {
+            return hvsFault;
+        }
+        if (fault != hvsFault) {
+            hvsFault = fault;
+            SharedPreferences current = L2hcFeature.prefs;
+            if (current != null) {
+                current.edit().putInt(PREF_HVS_FAULT, fault).apply();
+            }
+            String name;
+            int source;
+            try {
+                name = L2hcNative.nativeHvsFaultName();
+                source = L2hcNative.nativeHvsSource();
+            } catch (Throwable error) {
+                name = "?";
+                source = -1;
+            }
+            L2hcFeature.log("stage=hvs_fault event=changed code=" + fault
+                    + " name=" + name + " source=" + source + " reason=" + reason);
+        }
+        return hvsFault;
     }
 
     static void debugSetMode(Context ctx, int mode) {
@@ -479,6 +571,7 @@ final class HvsController {
         return "hvs_enabled=" + hvsEnabled + " hvs_mode=" + hvsMode
                 + " user_room=" + hvsUserRoom + " room_index=" + hvsRoom
                 + " wear=" + hvsWearMode + " wear_name="
-                + HvsRoomMapper.wearingName(hvsWearMode);
+                + HvsRoomMapper.wearingName(hvsWearMode)
+                + " fault=" + hvsFault;
     }
 }

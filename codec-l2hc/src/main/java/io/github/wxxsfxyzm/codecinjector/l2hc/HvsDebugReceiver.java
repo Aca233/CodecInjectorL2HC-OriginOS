@@ -10,7 +10,7 @@ import io.github.wxxsfxyzm.codecinjector.core.BluetoothHost;
 import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
 
 /**
- * HVS / MBB 调试广播入口（需要 DUMP 权限且只发往蓝牙进程，极昼D）：
+ * HVS 调试广播入口（需要 DUMP 权限且只发往蓝牙进程，极昼D）：
  * adb:
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_ON
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_OFF
@@ -20,7 +20,8 @@ import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_QUAT --ef w 1 --ef x 0 --ef y 0 --ef z 0
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TRACKING_ON
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TRACKING_OFF
- *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.INDHVS_SET_MODE --ei mode 2
+ *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_DEBUG_CANDIDATE --es mac AA:BB:CC:DD:EE:FF --es name FreeBuds\\ 6
+ *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_DEBUG_CANDIDATE --es mac AA:BB:CC:DD:EE:FF --es name ""
  * 以上全部可追加 --es mac AA:BB:CC:DD:EE:FF --es uuid <SPP UUID> 覆盖自动选择。
  */
 final class HvsDebugReceiver {
@@ -33,14 +34,14 @@ final class HvsDebugReceiver {
     private static final String HVS_QUAT = ACTION_PREFIX + "HVS_QUAT";
     private static final String HVS_TRACKING_ON = ACTION_PREFIX + "HVS_TRACKING_ON";
     private static final String HVS_TRACKING_OFF = ACTION_PREFIX + "HVS_TRACKING_OFF";
-    private static final String HVS_RECONNECT_TEST = ACTION_PREFIX + "HVS_RECONNECT_TEST";
     private static final String HVS_MBB_STATUS = ACTION_PREFIX + "HVS_MBB_STATUS";
-    private static final String INDHVS_SET_MODE = ACTION_PREFIX + "INDHVS_SET_MODE";
+    private static final String HVS_DEBUG_CANDIDATE = ACTION_PREFIX + "HVS_DEBUG_CANDIDATE";
 
     private HvsDebugReceiver() {
     }
 
     static void install(final BluetoothHost host) {
+        if (!BuildConfig.DEBUG) return;
         final L2hcMbbSpatial mbb = L2hcMbbSpatial.get();
         IntentFilter filter = new IntentFilter();
         filter.addAction(HVS_ON);
@@ -51,9 +52,8 @@ final class HvsDebugReceiver {
         filter.addAction(HVS_QUAT);
         filter.addAction(HVS_TRACKING_ON);
         filter.addAction(HVS_TRACKING_OFF);
-        filter.addAction(HVS_RECONNECT_TEST);
         filter.addAction(HVS_MBB_STATUS);
-        filter.addAction(INDHVS_SET_MODE);
+        filter.addAction(HVS_DEBUG_CANDIDATE);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
@@ -83,19 +83,14 @@ final class HvsDebugReceiver {
                     mbb.setExplicitTracking(true, mac, uuid);
                 } else if (HVS_TRACKING_OFF.equals(action)) {
                     mbb.setExplicitTracking(false, null, null);
-                } else if (HVS_RECONNECT_TEST.equals(action)) {
-                    HvsLinkGuard.testReconnect(host);
                 } else if (HVS_MBB_STATUS.equals(action)) {
                     L2hcFeature.log("stage=mbb_status " + mbb.statusLine());
                     L2hcFeature.log("stage=config " + HvsController.debugConfigLine());
-                } else if (INDHVS_SET_MODE.equals(action)) {
-                    int mode = intent.getIntExtra("mode", 2);
-                    if (mode < 0 || mode > 2) {
-                        L2hcFeature.log("stage=mbb_control event=invalid_indhvs_mode mode=" + mode);
-                    } else {
-                        mbb.probe(L2hcMbbProtocol.independentSetMode(mode),
-                                "indhvs_set_mode_" + mode, mac, uuid);
-                    }
+                } else if (HVS_DEBUG_CANDIDATE.equals(action)) {
+                    String name = intent.getStringExtra("name");
+                    HvsTargets.setDebugCandidateOverride(mac, name);
+                    L2hcFeature.log("stage=hvs_debug event=candidate_override addr=" + mac
+                            + " name=" + (name == null ? "" : name));
                 }
                 L2hcFeature.log("stage=hvs_control action=" + action
                         + " status=" + L2hcNative.nativeHvsStatus()

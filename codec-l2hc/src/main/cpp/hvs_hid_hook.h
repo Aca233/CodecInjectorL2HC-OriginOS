@@ -16,6 +16,11 @@ namespace hvs_hid {
 // 返回挂钩是否安装成功。每个进程调用一次是安全的。
 bool install(const port::StackApi& stack);
 
+// 设置 HVS 目标耳机的蓝牙地址（6 字节 bdaddr[0..5]）；传 nullptr 清除。
+// 仅用于把 btif_hh 对目标耳机的 incoming HID 连接引导到正常 resume 流程，
+// 避免影响其他 HID 设备（极昼D）。
+void set_target_addr(const uint8_t addr[6]);
+
 }  // namespace hvs_hid
 }  // namespace l2hc
 

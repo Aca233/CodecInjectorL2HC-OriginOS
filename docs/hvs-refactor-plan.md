@@ -4,11 +4,12 @@
 > 目标：清理排障期遗留代码，按职责整合分散实现，尽量贴近上游 `SscFeature` / `BudsSettingsBridge` 的组织方式，同时消除 HVS 对蓝牙主线程、音频线程和 SmartAudio 进程的额外开销。
 > 本文件只描述计划，不改变当前已真机验证的行为。
 >
-> 进度（2026-12-23）：
+> 进度（2026-12-24）：
 > - Phase 1 已完成并提交（`b8914a9`）：清理 BLE/UUID 探针、A7 覆盖与 native stream 回调死链。
 > - Phase 2/3 已完成并提交：按上游 `SscFeature` 同包拆类的做法，在 `io.github.wxxsfxyzm.codecinjector.l2hc` 同包新增 `HvsTargets` / `HvsRateGuard` / `HvsLinkGuard` / `HvsController` / `HvsDebugReceiver`，`L2hcFeature` 只保留薄接入点；共享协议切包与 SmartAudio 状态机统一留给 Phase 4。
+> - Phase 4 部分完成（状态机统一第一步）：新增纯 Java `HvsImuPolicy`，统一 `L2hcMbbSpatial` 与 `HuaweiSmartAudioBridge` 的 HVS 流启停/600ms 去抖/1900ms recenter/2B58 ACK 确认/result==2 无限重试/3.2s 最多 3 次重试/异常与断连重置规则；两边删除重复状态字段和分散分支，改为调用同一策略类。`HvsImuPolicyTest` 覆盖核心转移。
 > - Phase 5 部分完成：HVS 关闭时停止 200ms 播放监测轮询；native `g_enabled` 原子无锁快路径、四元数独立锁、控制线程预加载房间、移除音频路径逐样本诊断。
-> - 无 SSC 真机，SSC 隔离仅做静态核对；Phase 4、Phase 5 其余项与 Phase 6 待续。
+> - 无 SSC 真机，SSC 隔离仅做静态核对；Phase 4 剩余（SmartAudio 只保留 UI/SPP 代理、蓝牙进程唯一状态源、文件拆分与共享帧读取器）、Phase 5 其余项与 Phase 6 待续。
 
 ## 1. 复盘结论
 

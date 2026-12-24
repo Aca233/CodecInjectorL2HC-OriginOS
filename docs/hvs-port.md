@@ -390,9 +390,13 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
   3. 旧暂停路径还在 stream stop 时发 Hiecho AudioMgmt scene 0，与官方低延迟标志跨暂停保持的行为不一致。
 - 本次修复：
   - 暂停虚拟停止不再清 `hvsImuMode`，恢复条件与官方一致（>=1900ms 或 imuMode!=1 才重发 Follow）；Hiecho scene 17 不在普通暂停时清 0。
-  - `L2hcMbbSpatial.onHvsStreamState(true)` 在满足官方归零条件（首次或 since_stop>=1900ms）时调用 `L2hcNative.nativeHvsRecenter()`。
-  - 新增 `hvs::recenter()`：重置 `g_quat` 为 identity，清 FIFO/prefill，重新 `g_init(g_state,g_scratch)` 并重新 `ensure_room_locked()` 应用 room 参数，恢复 MultiCh upmix 窗口表；同时下一次 `set_quaternion` 打一条 `stage=hvs event=q_after_recenter` 日志，用于真机确认耳机 Follow 后 2B59 四元数是否回到 identity。
-- 待真机验证：暂停 >=3s 后恢复应看到 `event=hvs_recenter reset=1`、`stage=hvs event=recenter`、首帧 `q_after_recenter` 是否接近 (1,0,0,0)；若耳机重复 Follow 不回 identity，则需在手机侧增加相对四元数参考（乘法顺序需真机姿态验证）。
+  - `L2hcMbbSpatial.onHvsStreamState(true)` 在满足归零条件（首次或 since_stop>=1900ms）时，Follow 发出成功后立即同步调用 `L2hcNative.nativeHvsRecenter()`（恢复 2026-12-23 的旧版有效时序，避免等 ACK/异步 post 后落在新 2B59 流之后）。
+  - `hvs::recenter()`：重置 `g_quat` 为 identity，清 FIFO/prefill，重新 `g_init(g_state,g_scratch)` 并重新 `ensure_room_locked()` 应用 room 参数，恢复 MultiCh upmix 窗口表；下一次 `set_quaternion` 打一条 `stage=hvs event=q_after_recenter` 日志。
+- 2026-12-24 复核与调整（极昼D）：
+  - 移除 12-24 19:59 加的手机侧 `g_quat_base` 相对四元数基准和 `recenterPending` 门控；四元数恢复官方 raw 直通（归一化后直接送 HVS）。
+  - `HuaweiSmartAudioBridge` 恢复 Follow 确认（ACK 0 或首个 order==1）即发 `ACTION_HVS_RECENTER`，不再依赖 pending。
+  - `hvs_stage.cpp::set_enabled(true/false)` 增加 `g_init` 重初始化（启用时重新加载 room），对齐官方 wrapper 在 `EFFECT_CMD_ENABLE/DISABLE` 调 `AudioHvsInit` 的行为。
+- 待真机验证：暂停 >=3s 后恢复应看到 `event=hvs_recenter reset=1`（legacy）或 `hvs_recenter_requested`/`hvs_recenter_ack reset=1`（SmartAudio），并观察 `q_after_recenter` 与声场原点。
 ## 2026-12-23 蓝牙重启后头追失效：对齐 AAM16 重连/佩戴/ACK/重试链（极昼D）
 
 对照 AAM16 `SpatialAudioApi.q.b / J0 / I0 / N0 / c1` 与 `m00.b`（EarSensorManager），发现模块在重连与佩戴切换时漏了以下状态机，已离线修改并构建：
@@ -468,3 +472,36 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 未改动/确认无影响：`l2hc_codec.cpp` 的 `hvs_hid::install` 只观察并原样转发 `bta_hh_co_data`，不拦截其他 HID；`l2c_echo_hook` 的 LCB 逆序兜底只影响 Hiecho 主动请求发送，且在回调里始终转发原 `l2c_echo_data_cb`；`HuaweiSmartAudioBridge` 仅注入 `com.huawei.smartaudio` 进程，不 hook 系统蓝牙服务。遗留：`HuaweiSmartAudioBridge` 心跳会让 MBB 让出 SPP，但只影响目标 MBB，不影响 SSC/ALED；HVS 关闭时若仅连接 SSC，不再有任何 HVS 主动动作。
 
 构建：`gradle :app:assembleDebug` 通过（仅有既有 deprecated API 注记）；未改动真机/未安装，待下次手机连接回归单连 SSC 与双连接。
+---
+
+## HVS 俯仰响度异常（低头变大）根因定位（2026-12-23，极昼D）
+
+- 现象：真机/模拟中低头（`2B59` raw `f2>0`）时 HVS 总 RMS 变大；独立空间音频则是低头变小。
+- 根因一（数据链路）：`p60p/tools/erofs.py` 未处理 EROFS `LZ4_0PADDING`。压缩 pcluster 右对齐在 4 KiB 块尾，前面有任意长度 0 填充；旧读取器只跳过 0/1 个零，导致 ODM 的 `hvs_config.xml`/`reverbConfig.bin` 及 `libaudio_hvs_1_5.so` 尾部数据被误当作 plain/零填充。已新增 `G:\DB\huawei-spatial-audio\tools\erofs_fixed.py`（遍历前导零后 LZ4 解码），重提取后 64 位 HVS 的 backward twiddle 表与 32 位库逐字节一致，`repair_hvs_elf.py` 报 0/480 修复。
+- 根因二（配置版本）：此前 `deploy/hvs` 使用的是 AAM 云端 03 包（`VERSION="6.4"`），而 Mate80 Pro ODM 自带的是 `VERSION="6.3"`。AAM16 `ConfigDownloadManager` 在检测到 `/odm/etc/hvs/{hrtfConfig.bin,reverbConfig.bin,hvs_config.xml}` 时优先认为 ODM 文件可用；官方手机用的是同固件配套的 ODM 6.3 配置，而非云 6.4。
+- Unicorn 验证（`Audio HVS 3.0.1` + room_05，AAM16 映射 `{f0,f2,-f3,-f1}`，输入 440/1000 Hz 8 块）：
+
+| 资源 | identity TOT | 低头 x=+0.5 TOT | 抬头 x=-0.5 TOT |
+|---|---:|---:|---:|
+| 云 03（v6.4，旧部署） | 0.143260 | 0.149050（+4.0%，变大） | 0.113838 |
+| ODM 6.3（新部署） | 0.170566 | 0.164128（-3.8%，变小） | 0.133262 |
+
+- 处理：部署资源已切换为从 `u_odm.img` 正确重提取的 ODM 6.3 资产（`hvs_config.xml`/`reverbConfig.bin`/`room_00..24.bin`/`hrtfConfig.bin`）与干净重构建的 `libaudio_hvs_1_5.so`；旧云 6.4 部署备份在 `G:\DB\huawei-spatial-audio\deploy\hvs-cloud03-backup`。代码已恢复官方 AAM16 映射 `{f0,f2,-f3,-f1}`，不再翻转俯仰轴。
+- 注意：资产位于手机 `/data/misc/bluetooth/hvs/`，需重新执行 `deploy_hvs_to_device.py <serial>` 推送，仅重装 APK 不会更新资源。
+
+---
+
+## 头部追踪代码离线复核修复（2026-12-23，极昼D）
+
+- 原生 MBB（`L2hcMbbSpatial`）Follow 改为与官方/SmartAudio 桥一致：发送 `2B 58 01 01 01` 后保持 pending，收到 `2B 58` ACK `result==0` 才置 `hvsImuMode=1` 并调用 `nativeHvsRecenter()`；`result==2` 中止，`result==1`/超时走 3.2s 重试。
+- 修复 SPP 会话晚于播放流建立时漏 recenter：会话建立后重发 Follow，由 ACK 统一触发 `recenter()`；同时在会话关闭/断开/心跳让出/模式切固定时清理 pending 状态。
+- `order == -1` 三路径对齐：HID hook 立即把旧四元数回退为 identity；SmartAudio 桥接在 Follow 活跃时发送 `2B 58 01 01 00` 停 IMU；蓝牙进程 MBB 保持停止跟踪。
+- `hvs::set_quaternion()` 增加 `std::isfinite` 检查，拒绝 NaN/Inf 四元数并回退 identity。
+- 待真机验证日志：`event=imu_follow_ack ok=1 reset=1 path=legacy_ack`、`event=hvs_recenter ... path=legacy_ack`、`event=imu_retry ... reason=ack_timeout`；SmartAudio 路径 IMU 异常应出现 `imu_abnormal` + `imu_stream_cmd on=0 reason=imu_abnormal`。
+## 2026-12-24 HVS 多设备与链路隔离收口（极昼D）
+
+- 目标锁定：`HvsController.rememberTarget` 在已有 `hvs_target_addr` 后拒绝被其他设备覆盖；耳机连接监听与 `onL2hcCurrent` 仅在目标未登记时采纳华为候选设备，目标离线时其他华为耳机连接不会抢占目标、不会改写 HVS 状态。
+- HID 守卫收窄：`HvsLinkGuard` 的 `HidHostService.connect(BluetoothDevice)` 仅拦截已登记的 HVS 目标地址，不再按 `AUDIO_VIDEO` 或华为产品名兜底，也不再在守卫里补登记目标；`HvsTargets.isTargetDevice` 不再在目标未知时回落候选设备。
+- 48k 隔离：`HvsRateGuard.effectiveRateHz()` 仅对 HVS 目标设备返回 48k；`L2hcFeature` 的 autoSelect/质量纠偏/干净重连修复均改用它。HVS 开关不再改写全局持久化 `rate_hz`，只切换 native 运行时速率并在目标断开/关闭 HVS 时恢复基础偏好；旧版本遗留的 `rate_hz_before_hvs` 在恢复阶段迁回用户基础速率。
+- `vetoDebugCodecSelect` 的 HVS 保护也收窄到目标设备。
+- 已离线构建并通过 `:codec-l2hc:testDebugUnitTest :app:assembleDebug`；真机安装与回归待执行。

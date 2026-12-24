@@ -46,17 +46,11 @@ public class L2hcMbbProtocolTest {
                 L2hcMbbProtocol.spatialStatusSync(0, true, 0, 0)));
     }
 
-    @Test public void spatialQueryAndIndependentFramesExact() {
+    @Test public void spatialQueryAndIndependentModeFramesExact() {
         assertEquals("5A 00 05 00 2B 5A 01 00 9A 76",
                 hex(L2hcMbbProtocol.spatialQuery()));
-        assertEquals("5A 00 06 00 2B B4 16 01 00 5F 03",
-                hex(L2hcMbbProtocol.independentAbilityQuery()));
-        assertEquals("5A 00 0A 00 2B B4 01 01 18 02 00 03 00 9B 3F",
-                hex(L2hcMbbProtocol.independentStatusQuery()));
         assertEquals("5A 00 09 00 2B B4 01 01 18 02 01 02 40 AF",
                 hex(L2hcMbbProtocol.independentSetMode(2)));
-        assertEquals("5A 00 09 00 2B B4 01 01 18 03 01 01 47 FC",
-                hex(L2hcMbbProtocol.independentSetRoom(1)));
     }
 
     @Test public void parseImuReportMapsQuaternion() {
@@ -68,7 +62,7 @@ public class L2hcMbbProtocolTest {
         assertEquals(7, report.order);
         float[] q = report.toHvsQuaternion();
         assertEquals(1.0f, q[0], 1e-6f);
-        assertEquals(0.2f, q[1], 1e-6f);   // f2
+        assertEquals(0.2f, q[1], 1e-6f);   // f2（对齐 AAM16）
         assertEquals(-0.3f, q[2], 1e-6f);  // -f3
         assertEquals(-0.1f, q[3], 1e-6f);  // -f1
     }

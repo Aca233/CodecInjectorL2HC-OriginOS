@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
  * <p>对齐 AAM 16 的 ExtendedRoomModeUtil.b(userRoomMode, mac)：
  * roomIndex = userRoomMode + SCENE * wearingModeIndex；当佩戴方式序号大于等于
  * PRODUCT_COUNT 时回退到 userRoomMode。SCENE 与 PRODUCT_COUNT 从
- * hvs_config.xml 读取，缺省均为 5，对应云端 03 包（v6.4）的 25 个 NV：</p>
+ * hvs_config.xml 读取，缺省均为 5，对应 Mate80 Pro ODM HVS 6.3 的 25 个 NV：</p>
  *
  * <pre>
  * 0..4   HVS_INEAR_*       (FIDELITY/BOOK/MOVIE/MUSIC/LOWPOWER)
@@ -57,8 +57,8 @@ public final class HvsRoomMapper {
 
     private static final String[] CONFIG_CANDIDATES = new String[]{
             "/data/misc/bluetooth/hvs/hvs_config.xml",
-            "/data/misc/bluetooth/hvs_config.xml",
-            "/data/local/tmp/hvs/hvs_config.xml"
+            "/data/misc/bluetooth/hvs_builtin/hvs_config.xml",
+            "/data/misc/bluetooth/hvs_config.xml"
     };
 
     private static volatile int cachedScene = -1;
