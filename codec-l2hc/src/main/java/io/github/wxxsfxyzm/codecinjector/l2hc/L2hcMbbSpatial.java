@@ -46,28 +46,6 @@ public final class L2hcMbbSpatial {
     private static final String TAG = "CodecInjector";
     private static final L2hcMbbSpatial INSTANCE = new L2hcMbbSpatial();
 
-    private static final String UUID_SPP = "00001101-0000-1000-8000-00805F9B34FB";
-    private static final String UUID_OBEX = "00001106-0000-1000-8000-00805F9B34FB";
-    private static final String UUID_FD9A = "0000FD9A-0000-1000-8000-00805F9B34FB";
-    private static final String UUID_FDEE = "0000FDEE-0000-1000-8000-00805F9B34FB";
-    private static final String UUID_FED0 = "0000FED0-0000-1000-8000-00805F9B34FB";
-    private static final String UUID_FEA0 = "0000FEA0-0000-1000-8000-00805F9B34FB";
-    private static final String UUID_HUAWEI_BR_INSECURE = "8CE255C0-200A-11E0-AC64-0800200C9A66";
-    private static final String UUID_HUAWEI_ENG = "00101020-4C42-0065-636E-614465747942";
-
-    private static final Set<String> PROFILE_UUIDS = new HashSet<>(Arrays.asList(
-            "0000110A-0000-1000-8000-00805F9B34FB", // A2DP Source
-            "0000110B-0000-1000-8000-00805F9B34FB", // A2DP Sink
-            "0000110C-0000-1000-8000-00805F9B34FB",
-            "0000110D-0000-1000-8000-00805F9B34FB", // AVRCP Target
-            "0000110E-0000-1000-8000-00805F9B34FB", // AVRCP Controller
-            "0000110F-0000-1000-8000-00805F9B34FB",
-            "00001108-0000-1000-8000-00805F9B34FB", // Headset
-            "0000111E-0000-1000-8000-00805F9B34FB", // Handsfree
-            "00001112-0000-1000-8000-00805F9B34FB",
-            "00001131-0000-1000-8000-00805F9B34FB",
-            "0000111F-0000-1000-8000-00805F9B34FB"
-    ));
 
     private static final long RECONNECT_DELAY_MS = 2500L;
     // 状态机规则统一收敛到 HvsImuPolicy（与 SmartAudio 桥接共用，极昼D）。
@@ -631,7 +609,7 @@ public final class L2hcMbbSpatial {
             stopTrackingInternal(true);
             return;
         }
-        String mac = resolveMac(macHint);
+        String mac = HvsMbbClient.resolveMac(macHint, requestedMac, macResolver);
         if (mac == null) {
             log("event=tracking_wait_mac");
             return;
@@ -649,7 +627,7 @@ public final class L2hcMbbSpatial {
                 HvsMbbSession s = activeSession;
                 if (s != null) {
                     try {
-                        int[] v = resolvedOsVersion();
+                        int[] v = HvsMbbClient.resolvedOsVersion();
                         s.write(L2hcMbbProtocol.spatialStatusSync(currentSpatialState(),
                                 includeOsVersionTlv, v[0], v[1]));
                         sendPendingIndependentOff(s, "state_sync");
@@ -715,7 +693,7 @@ public final class L2hcMbbSpatial {
             submitStreamTask(() -> {
                 if (!isOwnedBySmartAudio() || !sppRouter.isSppReady()) return;
                 sendProxyFrame(L2hcMbbProtocol.imuReport(false), "tracking_stop");
-                int[] v = resolvedOsVersion();
+                int[] v = HvsMbbClient.resolvedOsVersion();
                 sendProxyFrame(L2hcMbbProtocol.spatialStatusSync(state,
                         includeOsVersionTlv, v[0], v[1]), "tracking_stop_a7");
                 log("event=tracking_stop_cmd sent state=" + state + " path=proxy");
@@ -724,7 +702,7 @@ public final class L2hcMbbSpatial {
             if (sendOff) {
                 try {
                     s.write(L2hcMbbProtocol.imuReport(false));
-                    int[] v = resolvedOsVersion();
+                    int[] v = HvsMbbClient.resolvedOsVersion();
                     s.write(L2hcMbbProtocol.spatialStatusSync(state,
                             includeOsVersionTlv, v[0], v[1]));
                     log("event=tracking_stop_cmd sent state=" + state
@@ -759,7 +737,7 @@ public final class L2hcMbbSpatial {
         final long handshake = sppRouter.bumpHandshake();
         sendPendingIndependentOffProxy(reason);
         int state = currentSpatialState();
-        int[] ver = resolvedOsVersion();
+        int[] ver = HvsMbbClient.resolvedOsVersion();
         if (state == 1) {
             sendProxyFrame(L2hcMbbProtocol.buildFrame(L2hcMbbProtocol.CMD_SPATIAL_QUERY,
                     new byte[]{0x01, 0x00}), "proxy_5a_" + reason);
@@ -837,7 +815,7 @@ public final class L2hcMbbSpatial {
             }
             HvsMbbSession session = null;
             try {
-                session = openSession(mac, requestedUuid);
+                session = HvsMbbClient.openSession(context, mac, requestedUuid);
                 if (session == null) {
                     log("event=connect_failed mac=" + mac + " retry_ms=" + RECONNECT_DELAY_MS);
                     sleepQuietly(RECONNECT_DELAY_MS);
@@ -856,7 +834,7 @@ public final class L2hcMbbSpatial {
                 // 新 SPP 会话下耳机侧 IMU 状态未知，按官方 effect start 重新走一次 2B58 判断。
                 hvsImu.resetFollow();
                 sendPendingIndependentOff(session, "session_ready");
-                int[] ver = resolvedOsVersion();
+                int[] ver = HvsMbbClient.resolvedOsVersion();
                 byte[] a7 = L2hcMbbProtocol.spatialStatusSync(currentSpatialState(),
                         includeOsVersionTlv, ver[0], ver[1]);
                 session.write(a7);
@@ -1028,7 +1006,7 @@ public final class L2hcMbbSpatial {
 
     private void replySpatialQuery(HvsMbbSession s, String reason) {
         int state = currentSpatialState();
-        int[] v = resolvedOsVersion();
+        int[] v = HvsMbbClient.resolvedOsVersion();
         byte[] a7 = L2hcMbbProtocol.spatialStatusSync(state,
                 includeOsVersionTlv, v[0], v[1]);
         boolean ok = false;
@@ -1092,192 +1070,7 @@ public final class L2hcMbbSpatial {
         }
     }
 
-    // ---------------- OS 版本与 MAC ----------------
-
-    private int[] resolvedOsVersion() {
-        int[] best = new int[]{0, 0};
-        for (String key : new String[]{"hw_sc.build.platform.version", "ro.huawei.build.display.id"}) {
-            String value = systemProperty(key);
-            int[] parsed = parseMajorMinor(value);
-            if (compareVersion(parsed, best) > 0) best = parsed;
-        }
-        return best;
-    }
-
-    private static int[] parseMajorMinor(String value) {
-        if (value == null) return new int[]{0, 0};
-        String s = value.trim();
-        int dot = s.indexOf('.');
-        int major = 0;
-        int minor = 0;
-        try {
-            if (dot > 0) {
-                major = parseIntPrefix(s.substring(0, dot));
-                minor = parseIntPrefix(s.substring(dot + 1));
-            } else {
-                major = parseIntPrefix(s);
-            }
-        } catch (Throwable ignored) {
-            return new int[]{0, 0};
-        }
-        return new int[]{major & 0xFF, minor & 0xFF};
-    }
-
-    private static int parseIntPrefix(String s) {
-        int end = 0;
-        while (end < s.length() && Character.isDigit(s.charAt(end))) end++;
-        if (end == 0) return 0;
-        try {
-            return Integer.parseInt(s.substring(0, end));
-        } catch (NumberFormatException e) {
-            return 0;
-        }
-    }
-
-    private static int compareVersion(int[] a, int[] b) {
-        int c = Integer.compare(a[0], b[0]);
-        return c != 0 ? c : Integer.compare(a[1], b[1]);
-    }
-
-    private static String systemProperty(String key) {
-        try {
-            Class<?> cls = Class.forName("android.os.SystemProperties");
-            Method get = cls.getMethod("get", String.class);
-            Object res = get.invoke(null, key);
-            return res instanceof String ? (String) res : "";
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
-    private String resolveMac(String hint) {
-        if (hint != null && !hint.trim().isEmpty()) return hint.trim().toUpperCase();
-        if (requestedMac != null && !requestedMac.isEmpty()) return requestedMac;
-        MacResolver r = macResolver;
-        if (r != null) {
-            try {
-                String m = r.resolveActiveMac();
-                if (m != null && !m.trim().isEmpty()) return m.trim().toUpperCase();
-            } catch (Throwable ignored) {
-            }
-        }
-        return null;
-    }
-
-    private BluetoothAdapter adapter() {
-        Context ctx = context;
-        if (ctx == null) return null;
-        try {
-            BluetoothManager bm = ctx.getSystemService(BluetoothManager.class);
-            if (bm != null) return bm.getAdapter();
-        } catch (Throwable ignored) {
-        }
-        try {
-            return BluetoothAdapter.getDefaultAdapter();
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private List<String> candidateUuids(String mac, String preferred) {
-        LinkedHashSet<String> out = new LinkedHashSet<>();
-        if (preferred != null && !preferred.isEmpty()) out.add(preferred.toUpperCase());
-        BluetoothAdapter ad = adapter();
-        if (ad != null && mac != null) {
-            try {
-                BluetoothDevice dev = ad.getRemoteDevice(mac);
-                Method m = dev.getClass().getMethod("getUuids");
-                Object res = m.invoke(dev);
-                if (res instanceof Object[]) {
-                    for (Object o : (Object[]) res) {
-                        UUID u = null;
-                        if (o instanceof UUID) u = (UUID) o;
-                        else if (o instanceof ParcelUuid) u = ((ParcelUuid) o).getUuid();
-                        else if (o != null) {
-                            try {
-                                Object got = o.getClass().getMethod("getUuid").invoke(o);
-                                if (got instanceof UUID) u = (UUID) got;
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                        if (u != null) {
-                            String s = u.toString().toUpperCase();
-                            if (!PROFILE_UUIDS.contains(s)) out.add(s);
-                        }
-                    }
-                }
-            } catch (Throwable t) {
-                log("event=get_uuids_error err=" + t);
-            }
-        }
-        // 华为/FreeClip 常见通道；实测按顺序尝试，也可用广播 --es uuid 覆盖。
-        for (String s : new String[]{
-                UUID_HUAWEI_BR_INSECURE, UUID_FD9A, UUID_FDEE, UUID_SPP, UUID_OBEX,
-                UUID_FED0, UUID_FEA0, UUID_HUAWEI_ENG
-        }) {
-            if (!PROFILE_UUIDS.contains(s)) out.add(s);
-        }
-        return new ArrayList<>(out);
-    }
-
-    private HvsMbbSession openSession(String mac, String preferredUuid) {
-        BluetoothAdapter ad = adapter();
-        if (ad == null) {
-            log("event=open_error err=no_adapter");
-            return null;
-        }
-        if (mac == null || mac.isEmpty()) {
-            log("event=open_error err=no_mac");
-            return null;
-        }
-        BluetoothDevice dev;
-        try {
-            dev = ad.getRemoteDevice(mac);
-        } catch (Throwable t) {
-            log("event=open_error err=" + t);
-            return null;
-        }
-        List<String> candidates = candidateUuids(mac, preferredUuid);
-        log("event=open_begin mac=" + mac + " candidates=" + candidates);
-        for (String uuidStr : candidates) {
-            BluetoothSocket sock = null;
-            try {
-                UUID uuid = UUID.fromString(uuidStr);
-                log("event=open_try uuid=" + uuidStr + " secure=1");
-                sock = dev.createRfcommSocketToServiceRecord(uuid);
-                sock.connect();
-                log("event=open_ok uuid=" + uuidStr + " secure=1");
-                return new HvsMbbSession(sock);
-            } catch (Throwable secureErr) {
-                closeQuietly(sock);
-                sock = null;
-                try {
-                    UUID uuid = UUID.fromString(uuidStr);
-                    log("event=open_try uuid=" + uuidStr + " secure=0");
-                    sock = dev.createInsecureRfcommSocketToServiceRecord(uuid);
-                    sock.connect();
-                    log("event=open_ok uuid=" + uuidStr + " secure=0");
-                    return new HvsMbbSession(sock);
-                } catch (Throwable insecureErr) {
-                    closeQuietly(sock);
-                    log("event=open_fail uuid=" + uuidStr
-                            + " secure_err=" + secureErr + " insecure_err=" + insecureErr);
-                }
-            }
-            sleepQuietly(150L);
-        }
-        return null;
-    }
-
-    private static void closeQuietly(BluetoothSocket s) {
-        if (s == null) return;
-        try {
-            s.close();
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static void log(String msg) {
+    static void log(String msg) {
         Log.w(TAG, "stage=mbb " + msg);
     }
 
