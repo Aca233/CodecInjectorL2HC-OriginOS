@@ -1,4 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="probe_module_description">CodecInjector 独立全量探测模块：只读观察华为耳机 / 智慧音频 / HyperOS 蓝牙链路，不参与编码与空间音频渲染。</string>
-</resources>
