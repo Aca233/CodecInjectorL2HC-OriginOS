@@ -73,6 +73,8 @@ final class HvsDebugReceiver {
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
+                String sender = getSentFromPackage();
+                if (sender == null || !("com.android.shell".equals(sender) || "android".equals(sender))) return;
                 String action = intent.getAction();
                 String mac = intent.getStringExtra("mac");
                 String uuid = intent.getStringExtra("uuid");

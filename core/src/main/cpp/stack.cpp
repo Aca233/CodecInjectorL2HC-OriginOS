@@ -4,6 +4,7 @@
 
 #include "port_api.h"
 
+#include <android/api-level.h>
 #include <android/log.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -118,6 +119,7 @@ void* start_session_backup;
 void* end_session_backup;
 uint32_t encoder_rate;       // rate reported by the last codec encoder init
 bool encoder_rate_pending;   // that init precedes the next setup_codec
+bool l2hc_restart_pending;   // L2HC init explicitly requests a HAL session restart
 uint32_t g_preferred_rate;   // developer-option sample-rate preference (48k/96k)
 uint32_t configured_rate;    // rate of the last setup_codec, 0 when not a registered codec
 uint32_t session_rate;       // rate the running HAL session was started with, 0 when unknown
@@ -137,10 +139,16 @@ void observe_end_session() {
 }
 bool observe_setup_codec(const void* config) {
     bool result = reinterpret_cast<SetupCodec>(setup_codec_backup)(config);
-    const bool new_registered_codec = encoder_rate_pending;
+    const bool l2hc_init = encoder_rate_pending && l2hc_restart_pending;
     configured_rate = encoder_rate_pending ? encoder_rate : 0;
     encoder_rate_pending = false;
+    l2hc_restart_pending = false;
     const bool registered = configured_rate != 0;
+    // 当前 setup 不是 L2HC 软件会话时，显式清除 START 修复标记，
+    // 避免从 L2HC 切到 offload codec 后该标记残留并误伤其它 codec 的 START。
+    if (!l2hc_init) {
+        __atomic_store_n(&l2hc_encoder_active, false, __ATOMIC_RELAXED);
+    }
     // 上游 03f5d17：software/offload 身份切换（含切回 AAC/LDAC）——栈重配时跳过
     // start_session（"Ignore calling startSession()"），切到 AAC 会无声、切回外放。
     // 这条对所有 codec 生效（registered 状态翻转即触发），补的是我们原来没覆盖的场景。
@@ -148,11 +156,10 @@ bool observe_setup_codec(const void* config) {
         info("session_switch", session_registered, registered);
         observe_end_session();
         observe_start_session();
-    // 我方 codec 的速率切换（48<->96）与身份切换（AAC->L2HC）。new_registered_codec
-    // 把关：只有我们的 codec 才让 encoder init 先于 setup_codec，绝不碰 AAC/LDAC。
-    // 坏路径首次连 AAC 走 offload 不过 hook，session_started 可能为 false，
-    // 此时仍重建 software session；session_started 只决定要不要先 end。
-    } else if (kSessionRestartOn && configured_rate && new_registered_codec) {
+    // SSC/AAC-ELD 恢复上游语义：仅当已有运行 session 且采样率真的变化时重启；
+    // L2HC 仍保留显式 l2hc_restart_pending（48<->96 与 AAC->L2HC 坏路径）。
+    } else if (kSessionRestartOn && configured_rate &&
+               (l2hc_init || (session_started && session_rate && session_rate != configured_rate))) {
         info("session_restart", static_cast<int>(session_rate), static_cast<int>(configured_rate));
         if (session_started) observe_end_session();
         observe_start_session();
@@ -234,6 +241,12 @@ unsigned int route_start_req(uint8_t* handles, uint8_t count) {
     if (logs_left(&start_fix_logs)) {
         info("start_req_fail", static_cast<int>(result),
              handles && count ? static_cast<int>(handles[0]) : -1);
+    }
+    // SCB state 偏移仅在 Android 17 (API 37) 上验证过；其它版本 fail-closed，
+    // 不做固定偏移读写，避免跨版本误读并误重试别的 codec。
+    if (android_get_device_api_level() != 37) {
+        if (logs_left(&start_fix_logs)) info("start_retry_skip_layout", 0, 0);
+        return result;
     }
     auto scb = reinterpret_cast<ScbByHdl>(scb_by_hdl_backup);
     for (unsigned int h = 1; h <= 96; ++h) {
@@ -387,7 +400,9 @@ bool route_codec_info(int32_t index, void* codec_id, uint8_t* caps, void* cfg,
     const auto original = reinterpret_cast<CodecInfo>(backup);
     const bool stock = original ? original(index, codec_id, caps, cfg) : false;
     const CodecPlugin* plugin = codec_for_index(index);
-    if (!plugin) return stock;
+    // 只有显式声明需要覆盖的 plugin（当前仅 L2HC）才改 provider::codec_info；
+    // SSC/AAC-ELD 保持栈原生 bits/rate/caps（AAC-ELD 为 16-bit/48k）。
+    if (!plugin || !plugin->override_codec_info) return stock;
 
     if (codec_id) {
         const uint64_t id = plugin->codec_id;
@@ -566,6 +581,8 @@ unsigned int route_write_req(uint8_t handle, void* packet, uint32_t timestamp,
                              uint8_t num, uint8_t opt) {
     auto original = reinterpret_cast<WriteReqOpt>(write_req_backup);
     unsigned int result = original(handle, packet, timestamp, num, opt);
+    // 观察/日志只针对 L2HC 软件会话；SSC/ALED/AAC/LDAC 不增加计数和周期日志。
+    if (!__atomic_load_n(&l2hc_encoder_active, __ATOMIC_RELAXED)) return result;
     if (result == 0) __atomic_fetch_add(&write_req_ok, 1UL, __ATOMIC_RELAXED);
     else __atomic_fetch_add(&write_req_bad, 1UL, __ATOMIC_RELAXED);
     unsigned long total = __atomic_fetch_add(&write_req_calls, 1UL, __ATOMIC_RELAXED) + 1;
@@ -725,14 +742,15 @@ DolbyHalStage& spatial() { return stage; }
 
 void note_encoder_rate(uint32_t rate) {
     encoder_rate = rate;
-    // 隔离后：通用 rate 上报不再触发 HAL 会话重建（SSC/AAC-ELD 走这条）。
-    // 关闭开关时恢复旧行为。L2HC 用 note_l2hc_encoder_rate() 显式置 pending。
-    if (!kIsolateL2hcHooks) encoder_rate_pending = true;
+    // 与上游一致：所有注册 software codec 都要记录 rate，供 observe_setup_codec
+    // 判断 session_registered / 采样率变化；SSC/AAC-ELD 不能漏掉这一步。
+    encoder_rate_pending = true;
 }
 
 void note_l2hc_encoder_rate(uint32_t rate) {
     encoder_rate = rate;
     encoder_rate_pending = true;
+    l2hc_restart_pending = true;
 }
 
 void note_preferred_rate(uint32_t rate) {

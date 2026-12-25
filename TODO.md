@@ -20,20 +20,20 @@
 
 ### P0 — 合并 main 前必须修复
 
-- [ ] **M1 恢复 SSC/AAC-ELD 会话重建，隔离范围收窄到 L2HC**
+- [x] **M1 恢复 SSC/AAC-ELD 会话重建，隔离范围收窄到 L2HC**
   - 文件：`core/src/main/cpp/stack.cpp`（`kIsolateL2hcHooks`、`note_encoder_rate`、`observe_setup_codec`）、`codec-ssc/src/main/cpp/ssc_codec.cpp`、`codec-aeld/src/main/cpp/aeld_codec.cpp`。
   - 现状：`kIsolateL2hcHooks=true` 时通用 `note_encoder_rate()` 不再置 `encoder_rate_pending`，但 SSC/AAC-ELD 仍调用它，导致 `configured_rate=0`、`session_registered=false`；48↔96 采样率切换失去 `session_restart`，software/offload 身份切换失去 `session_switch`，可能锁 48k/变调或切回 AAC 无声/回外放。这是相对上游的明确行为回退。
   - 做法：恢复 SSC/AAC-ELD 的 `encoder_rate_pending` 与 `session_registered` 语义；只把 L2HC 特有的 START 句柄修复、generic encoder 特殊路由、WRITE 日志、codec_info 覆盖限制在 L2HC（或按 `CodecPlugin` 能力声明）。
   - 验收：SSC UHQ 48↔96、AAC-ELD 48k、SSC/ALED↔AAC/LDAC 往返切换行为与上游一致；L2HC 48↔96 不回归；SSC/AAC-ELD 日志不再缺失会话重建事件。
 
-- [ ] **M2 `route_codec_info` 改为按 codec 提供配置，禁止无差别写 24-bit**
+- [x] **M2 `route_codec_info` 改为按 codec 提供配置，禁止无差别写 24-bit**
   - 文件：`core/src/main/cpp/stack.cpp`（`route_codec_info`、`install_codec_info`）。
   - 现状：任何命中的 plugin 都被覆盖为 `bits=0x02`（24-bit）、`channels=0x02`，采样率取 L2HC 的全局 `g_preferred_rate`；AAC-ELD 实际是 16-bit/48k，SSC 自身有 48/96 协商。
   - 影响：ALED 可能按 24-bit 配置失败或异常；SSC 被 L2HC 全局率偏好影响；属于公共路径回归。
   - 做法：给 `CodecPlugin` 增加 bits/channels/rate 能力声明，只让 L2HC 走当前偏好；ALED 固定 16-bit/48k，SSC 使用自身能力或保留原始 provider 返回值。
   - 验收：dumpsys/日志确认 ALED 16-bit/48k、SSC 自身 48/96、L2HC 当前配置不回归。
 
-- [ ] **M3 收紧 `l2hc_encoder_active` 生命周期，避免残留到其它 codec**
+- [x] **M3 收紧 `l2hc_encoder_active` 生命周期，避免残留到其它 codec**
   - 文件：`core/src/main/cpp/stack.cpp`（`route_generic_encoder`、`route_start_req`、`observe_setup_codec` / 会话结束路径）。
   - 现状：`l2hc_encoder_active` 只在下一次调用 `route_generic_encoder` 时更新；若从 L2HC 切到不走该函数的 offload codec（AAC/LDAC），标记可能残留 `true`，之后其它 codec 的 START 失败会误入 L2HC 的 SCB 重试/`0x1fe` 读写路径。
   - 做法：在 `observe_setup_codec` / `observe_end_session` 按当前是否 L2HC 显式清零；START 重试同时要求当前 L2HC 软件会话仍活跃。
@@ -41,61 +41,61 @@
 
 ### P1 — 跨设备、跨更新与稳定性
 
-- [ ] **M4 SmartAudio 空间音频 UI hook 加目标设备门控**
+- [x] **M4 SmartAudio 空间音频 UI hook 加目标设备门控**
   - 文件：`codec-l2hc/.../HvsSmartAudioUiHooks.java`。
   - 现状：`spatial_connect_state`、`x5`、`xn`、`setMode`、`setRoom`、`setIndHvs*` 等在 SmartAudio 进程全局生效，未判断当前设备是否 HVS 目标、HVS 是否开启；会影响同一 SmartAudio 下其它华为耳机的独立空间音频与能力显示。
   - 做法：所有空间音频 UI/状态 hook 先校验 `HvsController` 目标设备与 HVS 开关；非目标设备直接 `chain.proceed()`。
   - 验收：连非目标华为耳机时，SmartAudio 原生独立空间音频入口与行为不被改写；目标 FreeClip2 行为不变。
 
-- [ ] **M5 SmartAudio SPP 代理绑定目标设备，过滤非目标 2B59/MBB 帧**
+- [x] **M5 SmartAudio SPP 代理绑定目标设备，过滤非目标 2B59/MBB 帧**
   - 文件：`HvsSmartAudioSppProxy.java`、`L2hcMbbSpatial.java`（`onProxyFrame` / `handleMbbFrame`）。
   - 现状：所有 SPP 原始帧都会转发到蓝牙进程，`onProxyFrame()` 调用 `handleMbbFrame(frame, null)` 不校验来源设备；其它华为耳机的 IMU/MBB 帧可能污染 HVS 姿态状态。
   - 做法：代理侧携带 SPP 对端设备地址/标识；蓝牙进程只接受 `hvsTargetAddr` 对应设备的代理帧；`handleMbbFrame` 的 IMU 路径增加来源校验。
   - 验收：连其它华为耳机并产生 SPP/MBB 数据时，HVS 四元数/状态机无变化；目标设备代理帧正常。
 
-- [ ] **M6 SmartAudio 心跳与 SPP 重试节流、加门控**
+- [x] **M6 SmartAudio 心跳与 SPP 重试节流、加门控**
   - 文件：`HvsSmartAudioSppProxy.java`（`startSppHeartbeat`、`maybeRetrySpp`）。
   - 现状：SmartAudio 进程启动后每 1 秒发一次心跳；SPP 未 ready 时约每 4 秒无限重试，没有 HVS 目标/前台状态/最大次数/退避门控。
   - 做法：心跳延长到 5–10 秒并仅在 HVS 有目标且活跃时发送；SPP 重试加指数退避与最大次数；无 HVS 需求时停止心跳/重试。
   - 验收：HVS 关闭或无目标时无心跳/重试日志；目标连接异常时重试有上限且不常驻耗电。
 
-- [ ] **M7 收窄 HVS 候选目标与 HID guard 的影响面**
+- [x] **M7 收窄 HVS 候选目标与 HID guard 的影响面**
   - 文件：`codec-l2hc/.../HvsTargets.java`、`HvsLinkGuard.java`。
   - 现状：候选名单覆盖 FreeBuds/FreeClip/FreeLace/Eyewear/SAX 等较宽华为产品线；成为目标后即使 HVS 关闭，`HvsLinkGuard` 仍会拦截该设备的 phone-initiated `HidHostService.connect`。
   - 做法：仅对已验证 HVS 型号自动锁目标，或仅在用户显式启用 HVS 后启用 HID guard；非 HVS 设备回退原生 HID 连接。
   - 验收：普通华为耳机连接/HID 手势行为与原生一致；FreeClip2 的 HID 保活不回归。
 
-- [ ] **M8 `route_write_req` 日志按 L2HC 与 debug 门控**
+- [x] **M8 `route_write_req` 日志按 L2HC 与 debug 门控**
   - 文件：`core/src/main/cpp/stack.cpp`（`install_write_req` / `route_write_req`）。
   - 现状：所有 codec 每 200 个包打印一次 `write_req`，SSC/ALED/AAC 播放期间也会持续输出并增加每包 hook 开销。
   - 做法：仅在 L2HC 活跃且调试日志开启时统计/打印，或只保留异常分支。
   - 验收：SSC/ALED/AAC 播放日志无 `write_req` 周期输出；L2HC 调试时仍可观测。
 
-- [ ] **M9 HVS 资产释放移出蓝牙主线程**
+- [x] **M9 HVS 资产释放移出蓝牙主线程**
   - 文件：`HvsAssetInstaller.java`、`HvsController.install()`。
   - 现状：首次安装/升级时约 17MB 内置资产在 `HvsController.install()` 中同步删除、解压、写文件，阻塞蓝牙进程启动。
   - 做法：后台线程释放并暴露 readiness 状态，完成前 HVS fail-closed，不阻塞蓝牙主线程。
   - 验收：首次安装/升级时蓝牙启动不被资产 IO 长时间阻塞；资产未就绪时 HVS 明确拒绝且随后可恢复。
 
-- [ ] **M10 收紧无权限 exported receiver 与调试入口**
+- [x] **M10 收紧无权限 exported receiver 与调试入口**
   - 文件：`HvsController.java`（`registerSmartAudioReceiver`）、`L2hcFeature.java`、`HuaweiSmartAudioBridge.java`、`L2hcSettingsQualityBridge.java`、`PortRuntime.java`（`registerDebugControls`）。
   - 现状：多个 receiver 使用 `RECEIVER_EXPORTED` 且无权限，仅靠 `getSentFromPackage()` 校验；`PortRuntime` 调试广播在 release 也注册（仅 DUMP 权限保护）。
   - 做法：加 signature/privileged 权限或改 not-exported/显式绑定；调试控制入口叠加 `BuildConfig.DEBUG` 或显式编译开关。
   - 验收：第三方应用无法投递这些广播；SmartAudio/设置页正常联动不回归。
 
-- [ ] **M11 `HvsMbbSession` 缓冲上限与并发可见性**
+- [x] **M11 `HvsMbbSession` 缓冲上限与并发可见性**
   - 文件：`HvsMbbSession.java`（`readFrames`、`closed`）。
   - 现状：持续收到非 SOF 噪声时 `consumed=0` 可能不触发压缩，`buf` 无限增长并重复全缓冲扫描；`closed` 非 `volatile`。
   - 做法：无有效帧时丢弃无效前缀并设硬上限；`closed` 改 `volatile`/原子状态。
   - 验收：异常流下内存有界、无平方级扫描；停止会话可见性正确。
 
-- [ ] **M12 `HvsMbbClient.openSession` 支持超时、取消与 generation 校验**
+- [x] **M12 `HvsMbbClient.openSession` 支持超时、取消与 generation 校验**
   - 文件：`HvsMbbClient.java`（`openSession`）。
   - 现状：9 个 UUID 顺序尝试 secure/insecure 阻塞 `connect()`，无超时/取消/候选间 generation 检查；目标断连或 HVS 关闭后线程可能仍卡在连接。
   - 做法：连接超时、可取消；每个 UUID 尝试前检查 generation；会话关闭时中断/关闭 socket。
   - 验收：快速关闭/切换目标时后台 track 线程及时退出，不继续尝试旧 UUID。
 
-- [ ] **M13 SmartAudio 反射匹配收紧，避免更新后误 hook**
+- [x] **M13 SmartAudio 反射匹配收紧，避免更新后误 hook**
   - 文件：`HvsSmartAudioReflect.java`、`HvsSmartAudioUiHooks.java` 中 `findMethodByParams` / `findBooleanVoidMethod` 调用点。
   - 现状：按参数类型取第一个匹配，不校验方法名/所属类语义；SmartAudio 更新后可能命中错误重载。
   - 做法：增加方法名/类名/日志字符串/调用上下文约束，匹配不唯一时记录并跳过（fail-closed）。
@@ -103,31 +103,32 @@
 
 ### P2 — 清理、代码质量与跨版本加固
 
-- [ ] **M14 `stack.cpp` `+0x1fe` 偏移增加跨版本保护**
+- [x] **M14 `stack.cpp` `+0x1fe` 偏移增加跨版本保护**
   - 文件：`core/src/main/cpp/stack.cpp`（`route_start_req`）。
   - 现状：镜像路径已动态解析，但 SCB state 仍用 Android 17 固定偏移；Android 16 或布局变化时可能误读。
   - 做法：增加版本/结构校验或特征验证，无法确认布局时 fail-closed 跳过 START 重试。
   - 验收：非 Android 17 布局下不访问 `0x1fe` 重试；A17 行为不变。
 
-- [ ] **M15 明确 `kRateSwitchReconnectOn=false` 死分支去留**
+- [x] **M15 明确 `kRateSwitchReconnectOn=false` 死分支去留**
   - 文件：`L2hcFeature.java` 及相关 rate reconnect 代码。
   - 现状：开关关闭后大段物理重连逻辑成为死代码，长期存在 bit-rot 风险。
   - 做法：确认保留为实验回退还是删除/归档；若保留，在文档和日志中明确。
   - 验收：代码路径与开关语义一致，无未使用的隐藏入口。
 
-- [ ] **M16 消除 `L2hcSettingsQualityBridge` 的隐式安装顺序与 50ms 锚点依赖**
+- [x] **M16 消除 `L2hcSettingsQualityBridge` 的隐式安装顺序与 50ms 锚点依赖**
   - 文件：`L2hcSettingsQualityBridge.java`（约 87–117 行）及设置页 feature 注册顺序相关代码。
   - 现状：质量桥假设 SSC bridge 先安装，并以 SSC 项的 order 为锚点、延时 50ms 查找；若 feature 注册顺序变化、SSC bridge 改名或安装失败，会退回以 LDAC 为锚点，属于跨维护脆弱点。
   - 做法：改为显式 feature/稳定 key 查找，不依赖注册顺序和固定 delay；失败时记录明确日志并保持 SSC 原设置项不变。
   - 验收：调整 feature 顺序或临时缺失 SSC bridge 时，L2HC 质量项仍挂在预期分组且不影响 SSC 设置项。
 
 - [ ] **M17 收敛超大文件与单文件编排复杂度**
+  - 进展（极昼D）：已把 `HvsSmartAudioUiHooks` 的质量优先 hooks 拆到 `HvsSmartAudioQualityHooks`（原文件约 881 行降到约 430 行）；`HvsController` / `L2hcMbbSpatial` / `L2hcFeature` / `hvs_stage.cpp` 的进一步拆分留作后续纯重构提交，避免与本次行为修复混在一起。
   - 文件：`L2hcFeature.java`（约 871 行）、`L2hcMbbSpatial.java`（约 924 行）、`HvsSmartAudioUiHooks.java`（约 829 行）、`HvsController.java`（约 625 行）、`codec-l2hc/src/main/cpp/hvs_stage.cpp`（约 855 行）。
   - 现状：HVS 功能已拆出部分类，但上述文件仍承担大量反射、状态编排或 native 分支，阅读、审查和回滚成本偏高。
   - 做法：按职责继续拆分为小状态类/纯函数（不改变协议与 hook 顺序），补齐现有单测覆盖；纯重构单独提交，不与行为修复混在一起。
   - 验收：核心文件行数与职责明显下降；现有单测、native 夹具和真机行为结果不变。
 
-- [ ] **M18 明确合 main 时调查性文档与 `build-g.sh` 的去留**
+- [x] **M18 明确合 main 时调查性文档与 `build-g.sh` 的去留**
   - 文件：`docs/*`（`PR-DRAFT.md`、`PR-FULL.md`、`RELEASE-NOTES-draft.md`、`HANDOVER.md` 等约 30 个调查文档）、`build-g.sh`。
   - 现状：不影响运行，但包含大量过程性/一次性调查内容，合入 main 后容易形成过期说明和维护噪声。
   - 做法：区分必须保留的设计/对齐/测试文档与过程档案；过程档案迁出或归档，保留精简索引；明确 `build-g.sh` 是本地环境脚本还是可复用构建脚本。

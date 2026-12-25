@@ -35,7 +35,6 @@ final class L2hcSettingsQualityBridge {
     private static final int ROLE_OVERCLOCK = 4;
     private static final String TAG = "CodecInjectorSettings";
     private static final String KEY = "bluetooth_a2dp_l2hc_bitrate_mode";
-    private static final String SSC_KEY = "bluetooth_a2dp_ssc_bitrate_mode";
     private static final String LDAC_KEY = "bluetooth_select_a2dp_ldac_playback_quality";
     private static final String CATEGORY_KEY = "debug_networking_category";
     private static final String CODEC_CONTROLLER =
@@ -84,17 +83,19 @@ final class L2hcSettingsQualityBridge {
     }
 
     private static void schedule(Object screen, ClassLoader loader, int attempt) {
-        // SSC 质量桥先安装（features 列表里 SscFeature 在 L2hcFeature 之前），
-        // 且用 postDelayed(0)。把首次尝试延后一个 loop 轮次，让 SSC 先
-        // 找到锚点并算好 order；随后在下方读取它的 order。
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+        // 首次立即尝试，不等待 SSC bridge，也不依赖 feature 注册顺序；
+        // 只有 LDAC/分组尚未挂载时才在后续 loop 重试（极昼D）。
+        Handler handler = new Handler(Looper.getMainLooper());
+        Runnable task = () -> {
             try {
                 ensure(screen, loader);
             } catch (Throwable error) {
                 if (attempt < 5) schedule(screen, loader, attempt + 1);
-                else Log.e(TAG, "stage=l2hc_settings_quality event=insert_failed error=" + error);
+                else Log.e(TAG, "stage=l2hc_settings_quality event=insert_failed attempts=6 error=" + error);
             }
-        }, 50);
+        };
+        if (attempt == 0) handler.post(task);
+        else handler.postDelayed(task, 50L);
     }
 
     private static void ensure(Object screen, ClassLoader loader) throws ReflectiveOperationException {
@@ -103,18 +104,17 @@ final class L2hcSettingsQualityBridge {
         Context context = (Context) screen.getClass().getMethod("getContext").invoke(screen);
         registerReceiver(context);
 
-        // 原作者的 SSC 桥用 setOrder(i*2) 重排整个 category，并把自身放在
-        // ldacIndex*2+1。照搬到这里会让两个桥争用同一个 order 空间：
-        // 后执行的会覆盖对方的 order，把 L2HC 顶到顶部。改为以 SSC 项
-        // 已算好的 order 为锚点，紧跟其后。我们从不改动任何兄弟项的 order。
-        // SSC 先插入（见 schedule 的延时）。
-        Object ssc = find.invoke(screen, SSC_KEY);
+        // 只用稳定 key LDAC 计算本项 order，不读取 SSC 项、不依赖它先安装：
+        // SSC bridge 会把兄弟项重排为 i*2，并把自身放在 LDAC 的 +1；
+        // L2HC 固定放在 LDAC+2，因此无论谁先插入，最终都排在 SSC 之后且不改
+        // 动任何现有兄弟项的 order（极昼D）。
         Object ldac = find.invoke(screen, LDAC_KEY);
         Object group = find.invoke(screen, CATEGORY_KEY);
-        if (ldac == null || group == null) throw new IllegalStateException("anchor_missing");
-        // Prefer SSC's order as the anchor; fall back to LDAC if SSC is not attached yet.
-        Object anchor = ssc != null ? ssc : ldac;
-        int order = ((Number) anchor.getClass().getMethod("getOrder").invoke(anchor)).intValue() + 1;
+        if (ldac == null || group == null) {
+            throw new IllegalStateException("ldac_or_category_missing ldac="
+                    + (ldac != null) + " group=" + (group != null));
+        }
+        int order = ((Number) ldac.getClass().getMethod("getOrder").invoke(ldac)).intValue() + 2;
 
         if (existing != null) {
             // 旧版本可能把我们留在顶部并留下过期 order。每次页面重建都
@@ -179,8 +179,8 @@ final class L2hcSettingsQualityBridge {
                 if (received != null) displayPairs = received;
                 refresh();
             }
-        }, new IntentFilter(ACTION_STATE), null, new Handler(Looper.getMainLooper()),
-                Context.RECEIVER_EXPORTED);
+        }, new IntentFilter(ACTION_STATE), "android.permission.BLUETOOTH_CONNECT",
+                new Handler(Looper.getMainLooper()), Context.RECEIVER_EXPORTED);
     }
 
     private static void send(Object target, Intent intent) throws ReflectiveOperationException {

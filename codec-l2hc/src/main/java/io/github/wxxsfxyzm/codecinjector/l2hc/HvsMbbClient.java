@@ -15,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import static io.github.wxxsfxyzm.codecinjector.l2hc.L2hcMbbSpatial.log;
 
 /**
@@ -30,6 +31,10 @@ final class HvsMbbClient {
     private static final String UUID_FEA0 = "0000FEA0-0000-1000-8000-00805F9B34FB";
     private static final String UUID_HUAWEI_BR_INSECURE = "8CE255C0-200A-11E0-AC64-0800200C9A66";
     private static final String UUID_HUAWEI_ENG = "00101020-4C42-0065-636E-614465747942";
+    private static final long CONNECT_ATTEMPT_TIMEOUT_MS = 5000L;
+    private static final long CONNECT_TOTAL_TIMEOUT_MS = 30000L;
+    private static volatile BluetoothSocket connectingSocket;
+
     private static final Set<String> PROFILE_UUIDS = new HashSet<>(Arrays.asList(
             "0000110A-0000-1000-8000-00805F9B34FB", // A2DP Source
             "0000110B-0000-1000-8000-00805F9B34FB", // A2DP Sink
@@ -176,7 +181,39 @@ final class HvsMbbClient {
         return new ArrayList<>(out);
     }
 
-    static HvsMbbSession openSession(Context ctx, String mac, String preferredUuid) {
+    /** 关闭正在进行的 RFCOMM connect()，让断连/切换目标/关闭 HVS 能及时退出（极昼D）。 */
+    static void cancelConnect() {
+        BluetoothSocket s = connectingSocket;
+        connectingSocket = null;
+        closeQuietly(s);
+    }
+
+    private static boolean connectWithTimeout(BluetoothSocket sock, BooleanSupplier isCurrent) throws Exception {
+        if (!isCurrent.getAsBoolean()) {
+            closeQuietly(sock);
+            return false;
+        }
+        connectingSocket = sock;
+        Thread watchdog = new Thread(() -> {
+            sleepQuietly(CONNECT_ATTEMPT_TIMEOUT_MS);
+            if (connectingSocket == sock) {
+                connectingSocket = null;
+                closeQuietly(sock);
+            }
+        }, "l2hc-mbb-connect-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        try {
+            sock.connect();
+            return true;
+        } finally {
+            watchdog.interrupt();
+            if (connectingSocket == sock) connectingSocket = null;
+        }
+    }
+
+    static HvsMbbSession openSession(Context ctx, String mac, String preferredUuid,
+            BooleanSupplier isCurrent) {
         BluetoothAdapter ad = adapter(ctx);
         if (ad == null) {
             L2hcMbbSpatial.log("event=open_error err=no_adapter");
@@ -194,24 +231,47 @@ final class HvsMbbClient {
             return null;
         }
         List<String> candidates = candidateUuids(ctx, mac, preferredUuid);
+        long totalDeadline = System.currentTimeMillis() + CONNECT_TOTAL_TIMEOUT_MS;
         L2hcMbbSpatial.log("event=open_begin mac=" + mac + " candidates=" + candidates);
         for (String uuidStr : candidates) {
+            if (!isCurrent.getAsBoolean()) {
+                L2hcMbbSpatial.log("event=open_cancel stage=before_uuid uuid=" + uuidStr);
+                return null;
+            }
+            if (System.currentTimeMillis() >= totalDeadline) {
+                L2hcMbbSpatial.log("event=open_cancel stage=total_timeout");
+                return null;
+            }
             BluetoothSocket sock = null;
             try {
                 UUID uuid = UUID.fromString(uuidStr);
                 L2hcMbbSpatial.log("event=open_try uuid=" + uuidStr + " secure=1");
                 sock = dev.createRfcommSocketToServiceRecord(uuid);
-                sock.connect();
+                if (!connectWithTimeout(sock, isCurrent)) {
+                    L2hcMbbSpatial.log("event=open_cancel stage=secure uuid=" + uuidStr);
+                    return null;
+                }
                 L2hcMbbSpatial.log("event=open_ok uuid=" + uuidStr + " secure=1");
                 return new HvsMbbSession(sock);
             } catch (Throwable secureErr) {
                 closeQuietly(sock);
                 sock = null;
+                if (!isCurrent.getAsBoolean()) {
+                    L2hcMbbSpatial.log("event=open_cancel stage=after_secure uuid=" + uuidStr);
+                    return null;
+                }
                 try {
+                    if (System.currentTimeMillis() >= totalDeadline) {
+                        L2hcMbbSpatial.log("event=open_cancel stage=total_timeout");
+                        return null;
+                    }
                     UUID uuid = UUID.fromString(uuidStr);
                     L2hcMbbSpatial.log("event=open_try uuid=" + uuidStr + " secure=0");
                     sock = dev.createInsecureRfcommSocketToServiceRecord(uuid);
-                    sock.connect();
+                    if (!connectWithTimeout(sock, isCurrent)) {
+                        L2hcMbbSpatial.log("event=open_cancel stage=insecure uuid=" + uuidStr);
+                        return null;
+                    }
                     L2hcMbbSpatial.log("event=open_ok uuid=" + uuidStr + " secure=0");
                     return new HvsMbbSession(sock);
                 } catch (Throwable insecureErr) {
@@ -220,6 +280,7 @@ final class HvsMbbClient {
                             + " secure_err=" + secureErr + " insecure_err=" + insecureErr);
                 }
             }
+            if (!isCurrent.getAsBoolean()) return null;
             sleepQuietly(150L);
         }
         return null;

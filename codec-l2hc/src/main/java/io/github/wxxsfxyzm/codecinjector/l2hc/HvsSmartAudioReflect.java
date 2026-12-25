@@ -2,6 +2,8 @@
 package io.github.wxxsfxyzm.codecinjector.l2hc;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import org.luckypray.dexkit.DexKitBridge;
 import org.luckypray.dexkit.query.FindMethod;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
@@ -62,12 +64,19 @@ final class HvsSmartAudioReflect {
 
     private static Method findBooleanVoidMethod(Class<?> cls) {
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            List<Method> matches = new ArrayList<>();
             for (Method method : c.getDeclaredMethods()) {
                 Class<?>[] ps = method.getParameterTypes();
                 if (ps.length == 1 && ps[0] == boolean.class
                         && method.getReturnType() == void.class) {
-                    return method;
+                    matches.add(method);
                 }
+            }
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) {
+                log("stage=smart_audio_spatial event=callback_ambiguous class="
+                        + c.getName() + " matches=" + matches.size());
+                return null;
             }
         }
         for (Class<?> itf : cls.getInterfaces()) {
@@ -106,6 +115,7 @@ final class HvsSmartAudioReflect {
 
     static Method findMethodByParams(Class<?> cls, Class<?> returnType, Class<?>... params) {
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            List<Method> matches = new ArrayList<>();
             for (Method method : c.getDeclaredMethods()) {
                 if (method.getReturnType() != returnType) continue;
                 Class<?>[] ps = method.getParameterTypes();
@@ -114,7 +124,13 @@ final class HvsSmartAudioReflect {
                 for (int i = 0; i < ps.length; i++) {
                     if (ps[i] != params[i]) { match = false; break; }
                 }
-                if (match) return method;
+                if (match) matches.add(method);
+            }
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) {
+                log("stage=smart_audio event=reflect_ambiguous class=" + c.getName()
+                        + " return=" + returnType.getSimpleName() + " matches=" + matches.size());
+                return null;
             }
         }
         return null;

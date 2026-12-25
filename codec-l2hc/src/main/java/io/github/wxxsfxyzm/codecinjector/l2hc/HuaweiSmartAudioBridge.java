@@ -82,16 +82,25 @@ public final class HuaweiSmartAudioBridge {
     public static final String EXTRA_SPATIAL_ROOM = "spatial_room";
     // HVS fail-closed 故障码：0=正常，1=LIB_UNAVAILABLE，2=ASSET_MISSING，3=ROOM_SIZE_BAD，4=SETPARA_FAILED，5=INIT_FAILED（极昼D）。
     public static final String EXTRA_HVS_FAULT = "hvs_fault";
+    // HVS 目标设备地址，用于 SmartAudio 侧把空间音频 UI/SPP 代理限制在目标设备。
+    public static final String EXTRA_HVS_TARGET_ADDR = "hvs_target_addr";
+    // SmartAudio SPP 代理对端设备地址，用于蓝牙进程过滤非目标设备帧。
+    public static final String EXTRA_SPP_MAC = "spp_mac";
 
     private static final String TAG = "CodecInjectorSmartAudio";
     private static final String PREFS = "codecinjector_smart_audio";
     static final String KEY_QUALITY_PREF = "quality_preferred";
     static final String KEY_SPATIAL_MODE = "spatial_mode";
     static final String KEY_SPATIAL_ROOM = "spatial_room";
+    static final String KEY_HVS_ENABLED = "hvs_enabled";
+    static final String KEY_HVS_TARGET = "hvs_target_addr";
 
     static volatile boolean qualityPreferred = true;
     static volatile int spatialMode;   // 0=OFF, 1=FOLLOW, 2=FIXED
     static volatile int spatialRoom;
+    static volatile boolean hvsEnabled;
+    static volatile String hvsTargetAddr;
+    static volatile ClassLoader appLoader;
     // 部分耳机开启独立空间音频时会与 L2HC 互斥并回落到 AAC；
     // 本 ROM 上 AAC→L2HC 原地重配置失败时，可能把 A2DP 移出音频策略、造成扬声器出声。
     // 因此在开启高清空间音频（或调整模式/声场）时，需要额外关闭耳机侧独立空间音频开关。
@@ -116,6 +125,7 @@ public final class HuaweiSmartAudioBridge {
     /** 在 SmartAudio 进程加载 dexkit 并安装跨版本 hook（由 L2hcFeature.onPackage 调用）。 */
     static void install(XposedInterface xposed, String apkPath, ClassLoader loader) {
         log("stage=smart_audio event=install_begin");
+        appLoader = loader;
         try {
             System.loadLibrary("dexkit");
         } catch (Throwable error) {
@@ -159,6 +169,8 @@ public final class HuaweiSmartAudioBridge {
         qualityPreferred = p.getBoolean(KEY_QUALITY_PREF, true);
         spatialMode = clamp(p.getInt(KEY_SPATIAL_MODE, 0), 0, 2);
         spatialRoom = clamp(p.getInt(KEY_SPATIAL_ROOM, 0), 0, 4);
+        hvsEnabled = p.getBoolean(KEY_HVS_ENABLED, false);
+        hvsTargetAddr = normalizeMac(p.getString(KEY_HVS_TARGET, null));
         hvsFault = p.getInt(KEY_HVS_FAULT, 0);
         notifiedHvsFault = p.getInt(KEY_HVS_FAULT_NOTIFIED, 0);
         confirmedSpatialMode = -1;
@@ -170,8 +182,8 @@ public final class HuaweiSmartAudioBridge {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null) return;
                 String sender = getSentFromPackage();
-                if (sender != null && !BT_PACKAGE.equals(sender)
-                        && !"android".equals(sender)) {
+                if (sender == null || (!BT_PACKAGE.equals(sender)
+                        && !"android".equals(sender))) {
                     log("stage=smart_audio event=rejected_sender=" + sender);
                     return;
                 }
@@ -185,17 +197,29 @@ public final class HuaweiSmartAudioBridge {
                 int fault = intent.getIntExtra(EXTRA_HVS_FAULT, hvsFault);
                 boolean faultChanged = fault != hvsFault;
                 if (faultChanged) hvsFault = fault;
+                boolean hvsOn = intent.getBooleanExtra(EXTRA_HVS_ENABLED, hvsEnabled);
+                String targetExtra = normalizeMac(intent.getStringExtra(EXTRA_HVS_TARGET_ADDR));
+                String target = targetExtra != null ? targetExtra : hvsTargetAddr;
+                boolean targetChanged = !equalMac(target, hvsTargetAddr);
                 confirmedSpatialMode = mode;
                 confirmedSpatialRoom = room;
                 qualityPreferred = pref;
                 spatialMode = mode;
                 spatialRoom = room;
+                hvsEnabled = hvsOn;
+                hvsTargetAddr = target;
                 SharedPreferences.Editor editor = prefs(ctx).edit()
                         .putBoolean(KEY_QUALITY_PREF, pref)
                         .putInt(KEY_SPATIAL_MODE, mode)
-                        .putInt(KEY_SPATIAL_ROOM, room);
+                        .putInt(KEY_SPATIAL_ROOM, room)
+                        .putBoolean(KEY_HVS_ENABLED, hvsOn);
+                if (target != null) editor.putString(KEY_HVS_TARGET, target);
                 if (faultChanged) editor.putInt(KEY_HVS_FAULT, fault);
                 editor.apply();
+                if (targetChanged) {
+                    log("stage=smart_audio event=target addr=" + target);
+                }
+                HvsSmartAudioSppProxy.onHvsStateChanged();
                 log("stage=smart_audio event=state preferred=" + pref + " spatial=" + mode
                         + " room=" + room + " hvs_fault=" + fault);
                 if (hvsFault == 0) {
@@ -209,7 +233,7 @@ public final class HuaweiSmartAudioBridge {
                 }
                 HvsSmartAudioUiHooks.refreshUi();
             }
-        }, stateFilter, null, handler, Context.RECEIVER_EXPORTED);
+        }, stateFilter, "android.permission.BLUETOOTH_CONNECT", handler, Context.RECEIVER_EXPORTED);
         HvsSmartAudioSppProxy.ensureSppExecutor();
         HvsSmartAudioSppProxy.startSppHeartbeat(handler);
         sendQuery();
@@ -243,6 +267,61 @@ public final class HuaweiSmartAudioBridge {
 
     static int clamp(int value, int min, int max) {
         return value < min ? min : (value > max ? max : value);
+    }
+
+    static String normalizeMac(String addr) {
+        if (addr == null) return null;
+        String s = addr.trim().toUpperCase(java.util.Locale.ROOT);
+        if (!s.matches("[0-9A-F]{2}(:[0-9A-F]{2}){5}")) return null;
+        return s;
+    }
+
+    static boolean equalMac(String a, String b) {
+        return a == null ? b == null : a.equalsIgnoreCase(b);
+    }
+
+    static boolean isHvsTargetMac(String mac) {
+        String target = hvsTargetAddr;
+        String normalized = normalizeMac(mac);
+        return target != null && normalized != null && target.equalsIgnoreCase(normalized);
+    }
+
+    /** 当前 SmartAudio 页面/活动设备 MAC：优先 ed.a.f1()，回退已记录的 SpatialAudioWidget。 */
+    static String currentSmartAudioMac() {
+        try {
+            ClassLoader loader = appLoader;
+            if (loader != null) {
+                Class<?> deviceClass = Class.forName("ed.a", false, loader);
+                Class<?> pluginClass = Class.forName(
+                        "com.huawei.audiodevicekit.kitutils.plugin.Plugin", false, loader);
+                Method get = pluginClass.getDeclaredMethod("get", Class.class);
+                get.setAccessible(true);
+                Object device = get.invoke(null, deviceClass);
+                if (device != null) {
+                    Method f1 = deviceClass.getDeclaredMethod("f1");
+                    f1.setAccessible(true);
+                    Object mac = f1.invoke(device);
+                    String normalized = normalizeMac(mac instanceof String ? (String) mac : null);
+                    if (normalized != null) return normalized;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        Object widget = spatialWidgetRef != null ? spatialWidgetRef.get() : null;
+        if (widget != null) {
+            try {
+                Method mac = HvsSmartAudioReflect.findMethodDeep(
+                        widget.getClass(), "getCurrentDeviceMac");
+                if (mac != null) {
+                    mac.setAccessible(true);
+                    Object value = mac.invoke(widget);
+                    String normalized = normalizeMac(value instanceof String ? (String) value : null);
+                    if (normalized != null) return normalized;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
 
 }

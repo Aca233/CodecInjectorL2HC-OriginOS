@@ -29,6 +29,7 @@ final class HvsMbbSession {
     private final Object writeLock = new Object();
     private final LinkedBlockingQueue<byte[]> inbox = new LinkedBlockingQueue<>(512);
     private final Thread reader;
+    private static final int MAX_FRAME_TOTAL = 8192 + 5;
     private volatile boolean closed;
     private byte[] buf = new byte[0];
     private int consumed;
@@ -80,13 +81,19 @@ final class HvsMbbSession {
             if (end > consumed) {
                 byte[][] frames = splitFrames(buf, consumed, end);
                 consumed = end;
-                if (frames.length > 0) return frames;
+                if (frames.length > 0) {
+                    if (consumed > 4096 || consumed == buf.length) compactConsumed();
+                    return frames;
+                }
             }
             if (consumed > 0 && (consumed > 4096 || consumed == buf.length)) {
-                byte[] next = new byte[buf.length - consumed];
-                System.arraycopy(buf, consumed, next, 0, next.length);
+                compactConsumed();
+            } else if (consumed == 0 && buf.length > MAX_FRAME_TOTAL) {
+                // 没有任何完整帧时，若前缀全是噪声，只保留尾部一个最大帧长度，
+                // 防止 buf 无限增长与每轮全缓冲线性扫描（极昼D）。
+                byte[] next = new byte[MAX_FRAME_TOTAL];
+                System.arraycopy(buf, buf.length - MAX_FRAME_TOTAL, next, 0, MAX_FRAME_TOTAL);
                 buf = next;
-                consumed = 0;
             }
             long remain = deadline - System.currentTimeMillis();
             if (remain <= 0) return new byte[0][];
@@ -103,6 +110,14 @@ final class HvsMbbSession {
             System.arraycopy(more, 0, merged, buf.length, more.length);
             buf = merged;
         }
+    }
+
+    private void compactConsumed() {
+        if (consumed <= 0) return;
+        byte[] next = new byte[buf.length - consumed];
+        System.arraycopy(buf, consumed, next, 0, next.length);
+        buf = next;
+        consumed = 0;
     }
 
     boolean isOpen() {

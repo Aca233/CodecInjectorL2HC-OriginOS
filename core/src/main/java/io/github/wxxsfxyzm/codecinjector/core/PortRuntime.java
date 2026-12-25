@@ -101,7 +101,7 @@ public final class PortRuntime {
                     return;
                 }
                 BluetoothHost host = new BluetoothHost(module, context, handler, loader, codecs);
-                registerDebugControls(host);
+                if (BuildConfig.DEBUG) registerDebugControls(host);
                 try {
                     NativeBridge.watchSystemSpatializer(context, handler);
                 } catch (RuntimeException error) {
@@ -129,6 +129,8 @@ public final class PortRuntime {
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !BLUETOOTH.equals(intent.getPackage())) return;
+                String sender = getSentFromPackage();
+                if (sender == null || !("com.android.shell".equals(sender) || "android".equals(sender))) return;
                 String action = intent.getAction();
                 if (SPATIAL_ON.equals(action) || SPATIAL_OFF.equals(action)) {
                     NativeBridge.setSpatial(SPATIAL_ON.equals(action));

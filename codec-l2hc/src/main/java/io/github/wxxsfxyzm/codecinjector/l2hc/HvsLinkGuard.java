@@ -58,9 +58,11 @@ final class HvsLinkGuard {
                         BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
                         String addr = device != null
                                 ? HvsTargets.normalizeAddr(device.getAddress()) : null;
-                        // 只拦截已登记的 HVS 目标；不能用宽泛 AUDIO_VIDEO / 华为候选兜底，
-                        // 否则单连 SSC 或其他耳机也会被拦掉手机侧 HID 连接（极昼D）。
-                        boolean isTarget = HvsController.isTargetAddr(addr);
+                        // 只拦截已登记的 HVS 目标，并且要求已开启 HVS 或设备是已实测
+                        // FreeClip 型号；其它设备一律回退原生 HID 连接（极昼D）。
+                        boolean isTarget = HvsController.isTargetAddr(addr)
+                                && (HvsController.isEnabled()
+                                        || HvsTargets.isVerifiedHvsModel(device));
                         if (isTarget) {
                             L2hcFeature.log("stage=hvs_hid_guard event=skip_phone_connect addr="
                                     + addr + " hvs=" + HvsController.isEnabled()

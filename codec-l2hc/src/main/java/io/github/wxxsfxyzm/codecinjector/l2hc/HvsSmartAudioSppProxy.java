@@ -38,6 +38,12 @@ final class HvsSmartAudioSppProxy {
     private static long sppLastStateAt;
     private static volatile int sppLastState = -1;
     private static volatile boolean sppHeartbeatStarted;
+    private static volatile String sppDeviceMac;
+    private static int sppRetryCount;
+    private static long sppRetryDelayMs = 1500L;
+    private static final int SPP_RETRY_MAX = 5;
+    private static final long SPP_RETRY_MAX_DELAY_MS = 30000L;
+    private static final long SPP_HEARTBEAT_PERIOD_MS = 5000L;
 
     private HvsSmartAudioSppProxy() {
     }
@@ -84,7 +90,7 @@ final class HvsSmartAudioSppProxy {
             xposed.hook(onData).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object arg = chain.getArg(0);
-                        if (arg instanceof byte[]) onSppRawData((byte[]) arg);
+                        if (arg instanceof byte[]) onSppRawData((byte[]) arg, chain.getThisObject());
                         return chain.proceed();
                     });
         }
@@ -94,7 +100,10 @@ final class HvsSmartAudioSppProxy {
     }
 
     static void onSppStateChanged(Object manager, int state) {
-        if (manager != null) sppManager = manager;
+        if (manager != null) {
+            sppManager = manager;
+            sppDeviceMac = macOf(manager);
+        }
         sppLastState = state;
         sppLastStateAt = SystemClock.elapsedRealtime();
         boolean ready = state == 3;
@@ -105,7 +114,10 @@ final class HvsSmartAudioSppProxy {
                 synchronized (sppRxLock) {
                     sppRxBuf = new byte[0];
                 }
-                HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=ready epoch=" + sppConnectionEpoch);
+                sppRetryCount = 0;
+                sppRetryDelayMs = 1500L;
+                HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=ready epoch=" + sppConnectionEpoch
+                        + " mac=" + sppDeviceMac);
             } else {
                 synchronized (sppRxLock) {
                     sppRxBuf = new byte[0];
@@ -121,12 +133,25 @@ final class HvsSmartAudioSppProxy {
         Context context = HuaweiSmartAudioBridge.currentContext();
         if (context == null) return;
         try {
-            HuaweiSmartAudioBridge.send(new Intent(ACTION_SPP_HEARTBEAT)
+            Intent hb = new Intent(ACTION_SPP_HEARTBEAT)
                     .putExtra(EXTRA_SPP_READY, sppReady)
                     .putExtra(EXTRA_SPP_EPOCH, sppConnectionEpoch)
-                    .putExtra(EXTRA_SPATIAL_MODE, spatialMode));
+                    .putExtra(EXTRA_SPATIAL_MODE, spatialMode);
+            if (sppDeviceMac != null) hb.putExtra(EXTRA_SPP_MAC, sppDeviceMac);
+            HuaweiSmartAudioBridge.send(hb);
         } catch (Throwable error) {
             HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=heartbeat_error error=" + error);
+        }
+    }
+
+    static void onHvsStateChanged() {
+        sppRetryCount = 0;
+        sppRetryDelayMs = 1500L;
+        if (HuaweiSmartAudioBridge.hvsEnabled && HuaweiSmartAudioBridge.hvsTargetAddr != null) {
+            if (hvsMacAllowed()) {
+                sendHeartbeat();
+                maybeRetrySpp();
+            }
         }
     }
 
@@ -135,30 +160,41 @@ final class HvsSmartAudioSppProxy {
         sppHeartbeatStarted = true;
         handler.post(new Runnable() {
             @Override public void run() {
-                sendHeartbeat();
-                maybeRetrySpp();
+                if (HuaweiSmartAudioBridge.hvsEnabled
+                        && HuaweiSmartAudioBridge.hvsTargetAddr != null
+                        && hvsMacAllowed()) {
+                    sendHeartbeat();
+                    maybeRetrySpp();
+                }
                 Handler h = mainHandler;
-                if (h != null) h.postDelayed(this, 1000L);
+                if (h != null) h.postDelayed(this, SPP_HEARTBEAT_PERIOD_MS);
             }
         });
     }
 
     static void maybeRetrySpp() {
         if (sppReady) return;
+        if (!HuaweiSmartAudioBridge.hvsEnabled || HuaweiSmartAudioBridge.hvsTargetAddr == null) return;
+        if (!hvsMacAllowed()) return;
         Object manager = sppManager;
         Method connect = sppConnectMethod;
         if (manager == null || connect == null) return;
+        if (sppRetryCount >= SPP_RETRY_MAX) return;
         long now = SystemClock.elapsedRealtime();
-        if (now - sppLastRetryAt < 1500L) return;
-        // 正在连接中（state 1/2）时给状态机留 4 秒，避免不断重复创建；断链(0)后约 1.5 秒重试。
+        if (now - sppLastRetryAt < sppRetryDelayMs) return;
+        // 正在连接中（state 1/2）时给状态机留 4 秒，避免不断重复创建。
         if (sppLastState > 0 && sppLastState != 3 && now - sppLastStateAt < 4000L) return;
         sppLastRetryAt = now;
+        sppRetryCount++;
+        sppRetryDelayMs = Math.min(SPP_RETRY_MAX_DELAY_MS, sppRetryDelayMs * 2L);
         try {
             connect.setAccessible(true);
             Object result = connect.invoke(manager);
-            HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=retry state=" + sppLastState + " result=" + result);
+            HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=retry n=" + sppRetryCount
+                    + " state=" + sppLastState + " result=" + result);
         } catch (Throwable error) {
-            HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=retry_error error=" + error);
+            HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=retry_error n=" + sppRetryCount
+                    + " error=" + error);
         }
     }
 
@@ -200,7 +236,7 @@ final class HvsSmartAudioSppProxy {
                 Object manager = sppManager;
                 Method sendMethod = sppSendMethod;
                 boolean ok = false;
-                if (sppReady && epoch == sppConnectionEpoch
+                if (sppReady && epoch == sppConnectionEpoch && hvsMacAllowed()
                         && manager != null && sendMethod != null) {
                     ok = invokeSppSend(manager, sendMethod, frame);
                 } else {
@@ -238,8 +274,12 @@ final class HvsSmartAudioSppProxy {
     }
 
     /** 只做无状态拆帧并原样转发给蓝牙进程；协议解析与状态决策全部在蓝牙进程（极昼D）。 */
-    static void onSppRawData(byte[] chunk) {
+    static void onSppRawData(byte[] chunk, Object owner) {
         if (chunk == null || chunk.length == 0) return;
+        if (owner != null) {
+            String mac = macOf(owner);
+            if (mac != null) sppDeviceMac = mac;
+        }
         byte[][] frames;
         synchronized (sppRxLock) {
             byte[] merged = new byte[sppRxBuf.length + chunk.length];
@@ -258,10 +298,43 @@ final class HvsSmartAudioSppProxy {
                 HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=rx_forward n=" + sppForwardedFrames
                         + " len=" + frame.length + " epoch=" + epoch);
             }
-            HuaweiSmartAudioBridge.send(new Intent(ACTION_SPP_RX)
+            Intent rx = new Intent(ACTION_SPP_RX)
                     .putExtra(EXTRA_SPP_EPOCH, epoch)
-                    .putExtra(EXTRA_SPP_FRAME, frame));
+                    .putExtra(EXTRA_SPP_FRAME, frame);
+            if (sppDeviceMac != null) rx.putExtra(EXTRA_SPP_MAC, sppDeviceMac);
+            HuaweiSmartAudioBridge.send(rx);
         }
+    }
+
+    private static String macOf(Object manager) {
+        if (manager == null) return null;
+        try {
+            Method r = HvsSmartAudioReflect.findMethodDeep(manager.getClass(), "r");
+            if (r != null) {
+                r.setAccessible(true);
+                Object value = r.invoke(manager);
+                String normalized = normalizeMac(value instanceof String ? (String) value : null);
+                if (normalized != null) return normalized;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method mac = HvsSmartAudioReflect.findMethodDeep(manager.getClass(), "getMac");
+            if (mac != null) {
+                mac.setAccessible(true);
+                Object value = mac.invoke(manager);
+                String normalized = normalizeMac(value instanceof String ? (String) value : null);
+                if (normalized != null) return normalized;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean hvsMacAllowed() {
+        String mac = sppDeviceMac;
+        if (mac == null) return false;
+        return HuaweiSmartAudioBridge.isHvsTargetMac(mac);
     }
 
     static byte[][] splitMbbFramesLocked() {

@@ -39,6 +39,9 @@ struct CodecPlugin {
     // 该 codec 是否需要 AVDTP START 句柄重试修复（新注册 codec 的 SCB 无缓存句柄）。
     // 默认初始化器让 SSC/AAC-ELD 与测试 fake codec 省略该字段时也通过 -Werror，零改动即被隔离。
     bool needs_start_handle_fix = false;
+    // 是否由本插件覆盖 provider::codec_info 的 CodecId/caps/cfg。
+    // 只有 L2HC 需要；SSC/AAC-ELD 必须保留栈原生返回值（AAC-ELD 为 16-bit/48k）。
+    bool override_codec_info = false;
 };
 
 constexpr size_t kMaxCodecs = 8;

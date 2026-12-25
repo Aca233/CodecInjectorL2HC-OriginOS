@@ -15,9 +15,10 @@ void info(const char* event, int a, int b);
 // switched and steered from Java.
 DolbyHalStage& spatial();
 
-// 通用 rate 上报：只记录 PCM 速率，不再触发 HAL 会话重建（SSC/AAC-ELD 走这条）。
+// 通用 rate 上报：记录 PCM 速率并置 pending，由 observe_setup_codec 按上游语义
+// 判断会话重建/身份切换（SSC/AAC-ELD 走这条）。
 void note_encoder_rate(uint32_t rate);
-// L2HC 专用：记录速率并置 pending，触发 HAL 会话重建（见 docs/l2hc-isolation-plan.md）。
+// L2HC 专用：额外请求在 setup_codec 时重建 HAL software session。
 void note_l2hc_encoder_rate(uint32_t rate);
 
 // Sample-rate preference from the developer option, written by the codec's JNI

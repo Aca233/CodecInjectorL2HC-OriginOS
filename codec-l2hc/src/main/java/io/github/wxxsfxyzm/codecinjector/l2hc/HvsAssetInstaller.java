@@ -46,6 +46,25 @@ final class HvsAssetInstaller {
         return names;
     }
 
+    static boolean isReady() {
+        return installed;
+    }
+
+    /** 后台释放资产，避免在蓝牙进程启动路径上同步读取整个 APK（极昼D）。 */
+    static void installAsync(Context context, java.util.function.Consumer<Boolean> callback) {
+        if (installed) {
+            callback.accept(true);
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            boolean ok = ensureInstalled(context);
+            callback.accept(ok);
+        }, "hvs-asset-install");
+        worker.setDaemon(true);
+        worker.setPriority(Thread.MIN_PRIORITY);
+        worker.start();
+    }
+
     static synchronized boolean ensureInstalled(Context context) {
         if (installed) return true;
         if (context == null) return false;

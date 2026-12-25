@@ -351,7 +351,12 @@ public final class L2hcMbbSpatial {
      * SmartAudio 桥接每约 1 秒发来的心跳；首次进入/SPP 就绪变化时让出独占 SPP 会话。
      * HVS-Q1：让权后仍由本实例持有唯一状态机，指令经代理广播下发（极昼D）。
      */
-    public void onSmartAudioHeartbeat(boolean sppReady, long proxyEpoch) {
+    public void onSmartAudioHeartbeat(boolean sppReady, long proxyEpoch, String proxyMac) {
+        String target = currentMac != null ? currentMac : requestedMac;
+        if (target == null || proxyMac == null || !target.equalsIgnoreCase(proxyMac)) {
+            log("event=smart_audio_owner_drop mac=" + proxyMac + " target=" + target);
+            return;
+        }
         HvsSppRouter.OwnerUpdate update = sppRouter.onHeartbeat(sppReady, proxyEpoch);
         if (!update.wasOwned) {
             log("event=smart_audio_owner active=1 spp_ready=" + (update.ready ? 1 : 0)
@@ -383,9 +388,13 @@ public final class L2hcMbbSpatial {
         }
     }
 
-    /** SmartAudio 代理回传的完整 MBB 帧（仅在 SmartAudio 持有 SPP 时有效）。 */
-    public void onProxyFrame(long proxyEpoch, byte[] frame) {
+    /** SmartAudio 代理回传的完整 MBB 帧（仅在 SmartAudio 持有 SPP 且来源为目标设备时有效）。 */
+    public void onProxyFrame(long proxyEpoch, String proxyMac, byte[] frame) {
         if (frame == null || frame.length == 0) return;
+        if (currentMac == null || proxyMac == null || !currentMac.equalsIgnoreCase(proxyMac)) {
+            log("event=proxy_rx_drop_src mac=" + proxyMac + " target=" + currentMac);
+            return;
+        }
         if (!sppRouter.acceptRx(proxyEpoch)) {
             log("event=proxy_rx_drop epoch=" + proxyEpoch
                     + " want=" + sppRouter.epoch()
@@ -393,7 +402,8 @@ public final class L2hcMbbSpatial {
                     + " spp_ready=" + (sppRouter.isSppReady() ? 1 : 0));
             return;
         }
-        submitStreamTask(() -> handleMbbFrame(frame, null));
+        final String src = proxyMac;
+        submitStreamTask(() -> handleMbbFrame(frame, null, src));
     }
 
     public void onProxyTxResult(long proxyEpoch, long txId, boolean ok) {
@@ -534,6 +544,7 @@ public final class L2hcMbbSpatial {
             imu.policy().resetFollow();
         imu.policy().clearWear();
         }
+        HvsMbbClient.cancelConnect();
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
         }
@@ -630,8 +641,10 @@ public final class L2hcMbbSpatial {
             }
             HvsMbbSession session = null;
             try {
-                session = HvsMbbClient.openSession(context, mac, requestedUuid);
+                session = HvsMbbClient.openSession(context, mac, requestedUuid,
+                        () -> isCurrent(gen, mac));
                 if (session == null) {
+                    if (!isCurrent(gen, mac)) break;
                     log("event=connect_failed mac=" + mac + " retry_ms=" + RECONNECT_DELAY_MS);
                     sleepQuietly(RECONNECT_DELAY_MS);
                     continue;
@@ -693,7 +706,7 @@ public final class L2hcMbbSpatial {
                     byte[][] frames = session.readFrames(500L);
                     long now = System.currentTimeMillis();
                     for (byte[] frame : frames) {
-                        handleMbbFrame(frame, session);
+                        handleMbbFrame(frame, session, null);
                     }
                     if (!session.isOpen()) {
                         log("event=session_closed");
@@ -741,8 +754,13 @@ public final class L2hcMbbSpatial {
     }
 
     /** 直连与 SmartAudio 代理共用的 MBB 帧处理；只更新蓝牙进程唯一状态机并写 native（极昼D）。 */
-    private void handleMbbFrame(byte[] frame, HvsMbbSession s) {
+    private void handleMbbFrame(byte[] frame, HvsMbbSession s, String sourceMac) {
         if (frame == null || frame.length < 8) return;
+        if (s == null && (sourceMac == null || currentMac == null
+                || !currentMac.equalsIgnoreCase(sourceMac))) {
+            log("event=rx_drop_source mac=" + sourceMac + " target=" + currentMac);
+            return;
+        }
         boolean crcOk = L2hcMbbProtocol.verifyCrc(frame);
         int svc = L2hcMbbProtocol.service(frame);
         int cmd = L2hcMbbProtocol.command(frame);

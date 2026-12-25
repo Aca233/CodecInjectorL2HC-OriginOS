@@ -54,15 +54,35 @@ final class HvsTargets {
     static boolean isHuaweiHvsCandidate(BluetoothDevice device) {
         if (device == null) return false;
         String name = safeDeviceName(device);
+        boolean debugOverride = false;
         if (BuildConfig.DEBUG) {
             String override = debugCandidateName;
             if (override != null && isTargetAddr(device.getAddress(), debugCandidateAddr)) {
                 L2hcFeature.log("stage=hvs_debug event=candidate_override_used addr="
                         + normalizeAddr(device.getAddress()) + " name=" + override);
                 name = override;
+                debugOverride = true;
             }
         }
-        return HvsRoomMapper.wearingModeForProductName(name) >= 0;
+        // 自动锁定仅限已实测的 HVS 型号（FreeClip 系列）；其它华为产品线只有在用户
+        // 显式开启 HVS（或 debug 覆盖）时才允许登记，避免改变普通华为耳机的 HID 行为。
+        return debugOverride && name != null && !name.trim().isEmpty()
+                ? HvsRoomMapper.wearingModeForProductName(name) >= 0
+                : isVerifiedHvsModelName(name);
+    }
+
+    static boolean isVerifiedHvsModel(BluetoothDevice device) {
+        if (device == null) return false;
+        if (BuildConfig.DEBUG && debugCandidateName != null
+                && isTargetAddr(device.getAddress(), debugCandidateAddr)) {
+            return true;
+        }
+        return isVerifiedHvsModelName(safeDeviceName(device));
+    }
+
+    private static boolean isVerifiedHvsModelName(String name) {
+        if (name == null) return false;
+        return name.toLowerCase(java.util.Locale.ROOT).contains("freeclip");
     }
 
     static boolean isTargetDevice(BluetoothDevice device, String targetAddr) {
