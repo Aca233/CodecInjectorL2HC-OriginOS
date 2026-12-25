@@ -72,11 +72,6 @@ public final class L2hcMbbSpatial {
     private static final long RECONNECT_DELAY_MS = 2500L;
     // 状态机规则统一收敛到 HvsImuPolicy（与 SmartAudio 桥接共用，极昼D）。
     private static final long HVS_STOP_DEBOUNCE_MS = HvsImuPolicy.STOP_DEBOUNCE_MS;
-    // L2HC 编码器 init 只发生在 A2DP 连接/重配，暂停播放不会 cleanup；
-    // 因此播放起停用 native 帧时间戳判定（与 btif_a2dp_source_audio_tx_start/stop 对齐）。
-    private static final long HVS_PLAYBACK_IDLE_MS = 300L;
-    private static final long HVS_PLAYBACK_POLL_MS = 200L;
-    private static final long HVS_START_GRACE_MS = 800L;
 
     public interface MacResolver {
         String resolveActiveMac();
@@ -102,9 +97,22 @@ public final class L2hcMbbSpatial {
     // HVS 编码流（AudioEffect）状态与 2B58 归零状态（极昼D，对齐官方）。
     private volatile Handler mainHandler;
     private volatile ExecutorService streamExecutor;
-    private volatile boolean playbackWatchStarted;
     // HVS 流/Follow 状态机（蓝牙进程侧实例，与 SmartAudio 共用同一套规则，极昼D）。
     private final HvsImuPolicy hvsImu = new HvsImuPolicy();
+    // HVS-Q2：播放活动监测独立成类，策略常量与轮询收口在一处（极昼D）。
+    private final HvsPlaybackMonitor playbackMonitor = new HvsPlaybackMonitor(
+            new HvsPlaybackMonitor.Callbacks() {
+                @Override public boolean isEnabled() { return hvsEnabled; }
+                @Override public boolean isStreamActive() { return hvsImu.isStreamActive(); }
+                @Override public long lastStreamStartAt() { return hvsImu.lastStreamStartAt(); }
+                @Override public void log(String message) { L2hcMbbSpatial.this.log(message); }
+                @Override public void onAudibleStart(long frameAt) {
+                    onHvsStreamState(true, frameAt);
+                }
+                @Override public void onAudibleStop(long stopAt) {
+                    onHvsStreamState(false, stopAt);
+                }
+            });
 
     // 16.0.11.331 的 2B A7 版本 TLV 控制；默认按 16 格式，广播可切回 15 短帧。
     // 华为智慧音频进程存活/持有 SPP 数据通道时，MBB 主动让出独占的 RFCOMM 通道，
@@ -203,41 +211,7 @@ public final class L2hcMbbSpatial {
 
 
     private void startPlaybackActivityWatch() {
-        if (playbackWatchStarted) return;
-        Handler h = mainHandler;
-        if (h == null) return;
-        playbackWatchStarted = true;
-        h.postDelayed(new Runnable() {
-            @Override public void run() {
-                try {
-                    int ms = L2hcNative.nativeMsSinceLastAudible();
-                    long now = SystemClock.elapsedRealtime();
-                    if (hvsEnabled && ms >= 0 && ms < HVS_PLAYBACK_IDLE_MS) {
-                        if (!hvsImu.isStreamActive()) {
-                            long frameAt = now - ms;
-                            log("event=hvs_playback_watch active=1 ms_since_audible=" + ms
-                                    + " frame_at=" + frameAt);
-                            onHvsStreamState(true, frameAt);
-                        }
-                    } else if (hvsImu.isStreamActive()
-                            && now - hvsImu.lastStreamStartAt() >= HVS_START_GRACE_MS) {
-                        long stopAt = ms >= 0 ? now - ms : now;
-                        log("event=hvs_playback_watch active=0 ms_since_audible=" + ms
-                                + " stop_at=" + stopAt);
-                        onHvsStreamState(false, stopAt);
-                    }
-                } catch (Throwable error) {
-                    log("event=hvs_playback_watch_error err=" + error);
-                }
-                // 仅在 HVS 开启或仍有虚拟流需要收尾时轮询；关闭后自动停表，避免蓝牙主线程常驻唤醒。
-                if (hvsEnabled || hvsImu.isStreamActive()) {
-                    Handler next = mainHandler;
-                    if (next != null) next.postDelayed(this, HVS_PLAYBACK_POLL_MS);
-                } else {
-                    playbackWatchStarted = false;
-                }
-            }
-        }, HVS_PLAYBACK_POLL_MS);
+        playbackMonitor.start(mainHandler);
     }
 
     public boolean isHvsStreamActive() {

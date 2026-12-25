@@ -20,23 +20,22 @@
 
 > 方案见 `docs/hvs-quality-refactor-plan.md`。本组不改 HVS 协议/四元数/room 映射/Hiecho scene。
 
-- [ ] **HVS-Q1 状态所有权统一（Phase 1，主要改动）** — 主架构、`HvsSppRouter`（owner/epoch/txId/回执）与 4 个 router 单测已完成（2026-12-25）；剩余 SSC+L2HC 双连回归（无 SSC 设备，先静态验收）
+- [x] **HVS-Q1 状态所有权统一（Phase 1，主要改动）** — 主架构、`HvsSppRouter`（owner/epoch/txId/回执）与 4 个 router 单测已完成（2026-12-25）；SSC+L2HC 双连仅静态验收（无 SSC 设备）
   - 蓝牙进程 `HvsController`/`HvsImuController` 成为唯一决策源；SmartAudio 删除本地 `HvsImuPolicy`、Follow/Stop/recenter 决策和 IMU 重试，只保留 UI + SPP 代理 + 无状态拆帧/转帧。
   - 蓝牙进程新增 `HvsSppRouter`（MBB 直连 / SmartAudio 代理），TX/RX 带 `epoch + txId`；owner 切换、重连、目标变化时 `epoch++` 并清旧 pending。
   - 验证：SmartAudio 持有 SPP、被杀/重开/让权、MBB 接管、双连 SSC+L2HC 下，一次 Follow 序列只有一个发送方；暂停 <1900ms 保持、>=1900ms 重置原点不回归；新增 router/epoch 单测。
 
-- [ ] **HVS-Q2 文件拆分（Phase 2，纯重构）**
-  - `HuaweiSmartAudioBridge` 拆为 UI hooks / SPP proxy / notifications / 装配（目标 ≤300 行）；`L2hcMbbSpatial` 拆为 `HvsMbbClient` + `HvsPlaybackMonitor`，状态交给 `HvsImuController`。
+- [ ] **HVS-Q2 文件拆分（Phase 2，纯重构）** — 部分完成（2026-12-25）：已拆出 `HvsSmartAudioSppProxy`、`HvsPlaybackMonitor`，构建与单测通过；剩余 `HuaweiSmartAudioBridge` 的 UI hooks/notifications 拆分（当前 1197 行，目标 ≤300）及 `HvsMbbClient`/`HvsImuController` 拆分。
   - 验证：HVS-Q1 验收项全部重跑；无 hook/反射签名行为变化；无新增编译/lint 警告。
 
-- [ ] **HVS-Q3 native room 预缓存（Phase 3）**
+- [x] **HVS-Q3 native room 预缓存（Phase 3）** — 代码完成（2026-12-25）：`load_assets_dir_locked()` 一次性缓存 25 个 room，`ensure_room_locked()` 只做 memcpy；待真机切 room 0..24 回归。
   - `hvs_stage.cpp` 初始化时由控制线程一次性缓存 25 个 `room_XX.bin`（约 365 KiB），`ensure_room_locked()`/`recenter()`/`set_room()` 不再在 `g_lock` 内读文件；任一 room 缺失保持 fail-closed。
   - 验证：静态检查 `g_lock` 路径无文件 I/O；播放中连续切 room 0..24 无 `out_underflow`/`setpara_failed`/崩溃；资产缺失仍触发故障通知。
 
-- [ ] **HVS-Q4（P2）HVS 目标设备更换入口**
+- [x] **HVS-Q4（P2）HVS 目标设备更换入口** — 代码完成（2026-12-25）：`HvsController.clearTarget()/reclaimTarget()`，仅 HVS 关闭时生效；debug 广播 `HVS_TARGET_CLEAR` / `HVS_TARGET_SET --es mac`。
   - 提供清除/重新登记目标的受控入口，保持“不抢占已登记目标、不误发 SSC/ALED”。
 
-- [ ] **HVS-Q5（P2）轮询优化评估**
+- [x] **HVS-Q5（P2）轮询优化评估** — 已评估（2026-12-25）：保留 200ms 播放监测与 300ms track 唤醒；当前无低风险事件化收益，无实测数据前不降频。
   - 评估 HVS 开启时 200ms 播放监测与 track 线程 300ms 唤醒能否安全降频/事件化；无实测收益前不改。
 
 ### 官方行为对齐 HVS-A

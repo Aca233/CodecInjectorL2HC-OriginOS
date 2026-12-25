@@ -132,6 +132,8 @@ SmartAudio 只做**无状态拆帧**（复用 `L2hcMbbProtocol` 的纯帧边界�
 
 ### Phase 2：文件拆分（纯重构，不改行为）
 
+**状态（2026-12-25）**：部分落地。已拆出 `HvsSmartAudioSppProxy`（SPP hook/心跳/拆帧转发）和 `HvsPlaybackMonitor`（200ms 播放活动监测）；`HuaweiSmartAudioBridge` 1197 行、`L2hcMbbSpatial` 1401 行，剩余 UI hooks/notifications、`HvsMbbClient`/`HvsImuController` 拆分待继续。
+
 范围：按 §2.4 拆 `HuaweiSmartAudioBridge` 和 `L2hcMbbSpatial`；删除不再使用的字段/方法；更新 `docs/hvs-refactor-plan.md` 状态。
 
 验收：
@@ -141,6 +143,8 @@ SmartAudio 只做**无状态拆帧**（复用 `L2hcMbbProtocol` 的纯帧边界�
 - 无新增 lint/编译警告；无反射签名和 hook 行为变化。
 
 ### Phase 3：native room 预缓存
+
+**状态（2026-12-25）**：代码已落地，等待真机切 room 回归。
 
 范围：按 §2.5 修改 `hvs_stage.cpp`，增加 25 room 缓存与初始化失败语义；去掉 `ensure_room_locked()` 中运行时文件读取。
 
@@ -153,8 +157,8 @@ SmartAudio 只做**无状态拆帧**（复用 `L2hcMbbProtocol` 的纯帧边界�
 
 ### Phase 4（P2，后续按需）
 
-- HVS 目标设备更换：提供清除/重新登记目标的受控入口，同时保持“不抢占已登记目标、不误发 SSC/ALED”的约束。
-- 轮询优化评估：HVS 开启时 `L2hcMbbSpatial` 200ms 播放监测与 track 线程 300ms 唤醒是否存在低风险降频/事件化空间；无实测收益前不改。
+- HVS 目标设备更换：已完成受控入口 `HvsController.clearTarget()` / `reclaimTarget()`，仅 HVS 关闭时生效，debug 广播 `HVS_TARGET_CLEAR` / `HVS_TARGET_SET --es mac`；已登记目标仍锁定不抢占。
+- 轮询优化评估：已评估，保留 `HvsPlaybackMonitor` 200ms 监测与 track 线程 300ms 唤醒；当前无可安全事件化的低风险路径，无实测收益前不改。
 
 ## 4. 风险与回滚
 

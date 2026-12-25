@@ -256,6 +256,56 @@ final class HvsController {
         return HvsTargets.isTargetAddr(addr, hvsTargetAddr);
     }
 
+    /**
+     * HVS-Q4：受控清除已登记目标。仅在 HVS 关闭时允许，避免运行中把空间音频状态留给旧设备；
+     * 清除后下一次候选/当前 L2HC 耳机连接才可重新登记，不主动向 SSC/ALED 发任何帧（极昼D）。
+     */
+    static synchronized boolean clearTarget(String reason) {
+        if (hvsEnabled) {
+            L2hcFeature.log("stage=hvs_target event=clear_skip reason=hvs_enabled");
+            return false;
+        }
+        String old = hvsTargetAddr;
+        if (old == null) {
+            L2hcFeature.log("stage=hvs_target event=clear_noop reason=" + reason);
+            return false;
+        }
+        hvsTargetAddr = null;
+        hvsTargetConnected = false;
+        SharedPreferences current = L2hcFeature.prefs;
+        if (current != null) current.edit().remove(PREF_HVS_TARGET_ADDR).apply();
+        syncTargetAddrToNative();
+        L2hcMbbSpatial.get().onDeviceDisconnected(old);
+        L2hcFeature.log("stage=hvs_target event=clear old=" + old + " reason=" + reason);
+        return true;
+    }
+
+    /**
+     * HVS-Q4：受控重新登记目标。只在当前无目标、HVS 关闭且设备确实是华为 HVS 候选时生效；
+     * 已登记其他目标时保持锁定，不抢占（极昼D）。
+     */
+    static synchronized boolean reclaimTarget(BluetoothDevice device, String reason) {
+        if (device == null) return false;
+        if (hvsEnabled) {
+            L2hcFeature.log("stage=hvs_target event=reclaim_skip reason=hvs_enabled");
+            return false;
+        }
+        String addr = HvsTargets.normalizeAddr(device.getAddress());
+        if (addr == null) return false;
+        if (hvsTargetAddr != null && !addr.equalsIgnoreCase(hvsTargetAddr)) {
+            L2hcFeature.log("stage=hvs_target event=reclaim_skip_locked addr=" + addr
+                    + " target=" + hvsTargetAddr + " reason=" + reason);
+            return false;
+        }
+        if (!HvsTargets.isHuaweiHvsCandidate(device)) {
+            L2hcFeature.log("stage=hvs_target event=reclaim_skip_not_candidate addr=" + addr
+                    + " reason=" + reason);
+            return false;
+        }
+        rememberTarget(device, reason);
+        return addr.equalsIgnoreCase(hvsTargetAddr);
+    }
+
     static void rememberTarget(BluetoothDevice device, String reason) {
         if (device == null) return;
         String addr = HvsTargets.normalizeAddr(device.getAddress());

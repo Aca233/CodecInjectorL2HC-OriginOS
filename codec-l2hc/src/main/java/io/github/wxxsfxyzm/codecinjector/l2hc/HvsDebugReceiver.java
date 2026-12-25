@@ -2,6 +2,7 @@
 package io.github.wxxsfxyzm.codecinjector.l2hc;
 
 import android.Manifest;
+import android.bluetooth.BluetoothAdapter;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -22,6 +23,8 @@ import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TRACKING_OFF
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_DEBUG_CANDIDATE --es mac AA:BB:CC:DD:EE:FF --es name FreeBuds\\ 6
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_DEBUG_CANDIDATE --es mac AA:BB:CC:DD:EE:FF --es name ""
+ *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TARGET_CLEAR
+ *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TARGET_SET --es mac AA:BB:CC:DD:EE:FF
  * 以上全部可追加 --es mac AA:BB:CC:DD:EE:FF --es uuid <SPP UUID> 覆盖自动选择。
  */
 final class HvsDebugReceiver {
@@ -36,6 +39,8 @@ final class HvsDebugReceiver {
     private static final String HVS_TRACKING_OFF = ACTION_PREFIX + "HVS_TRACKING_OFF";
     private static final String HVS_MBB_STATUS = ACTION_PREFIX + "HVS_MBB_STATUS";
     private static final String HVS_DEBUG_CANDIDATE = ACTION_PREFIX + "HVS_DEBUG_CANDIDATE";
+    private static final String HVS_TARGET_CLEAR = ACTION_PREFIX + "HVS_TARGET_CLEAR";
+    private static final String HVS_TARGET_SET = ACTION_PREFIX + "HVS_TARGET_SET";
 
     private HvsDebugReceiver() {
     }
@@ -54,6 +59,8 @@ final class HvsDebugReceiver {
         filter.addAction(HVS_TRACKING_OFF);
         filter.addAction(HVS_MBB_STATUS);
         filter.addAction(HVS_DEBUG_CANDIDATE);
+        filter.addAction(HVS_TARGET_CLEAR);
+        filter.addAction(HVS_TARGET_SET);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
@@ -91,6 +98,17 @@ final class HvsDebugReceiver {
                     HvsTargets.setDebugCandidateOverride(mac, name);
                     L2hcFeature.log("stage=hvs_debug event=candidate_override addr=" + mac
                             + " name=" + (name == null ? "" : name));
+                } else if (HVS_TARGET_CLEAR.equals(action)) {
+                    HvsController.clearTarget("debug_broadcast");
+                } else if (HVS_TARGET_SET.equals(action)) {
+                    String targetMac = HvsTargets.normalizeAddr(mac);
+                    BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                    if (targetMac != null && adapter != null) {
+                        HvsController.reclaimTarget(adapter.getRemoteDevice(targetMac),
+                                "debug_broadcast");
+                    } else {
+                        L2hcFeature.log("stage=hvs_target event=reclaim_skip reason=bad_mac");
+                    }
                 }
                 L2hcFeature.log("stage=hvs_control action=" + action
                         + " status=" + L2hcNative.nativeHvsStatus()

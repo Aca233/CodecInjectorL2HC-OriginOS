@@ -94,6 +94,8 @@ uint8_t* g_hrtf = nullptr;
 size_t g_hrtf_len = 0;
 uint8_t* g_reverb = nullptr;
 size_t g_reverb_len = 0;
+// HVS-Q3：初始化时一次性缓存 25 个 room，运行期切换/重载/最近原点不再在 g_lock 内读文件（极昼D）。
+uint8_t* g_room_cache = nullptr;
 alignas(8) uint8_t g_config[kBlobSize];
 bool g_ready = false;
 std::atomic<bool> g_enabled{false};
@@ -225,6 +227,8 @@ void free_assets_locked() {
     free(g_reverb);
     g_reverb = nullptr;
     g_reverb_len = 0;
+    free(g_room_cache);
+    g_room_cache = nullptr;
     g_loaded_room = -1;
     memset(g_config, 0, sizeof(g_config));
 }
@@ -335,6 +339,37 @@ bool load_assets_dir_locked(const char* dir) {
         set_fault_locked(kFaultAssetMissing);
         return false;
     }
+    // HVS-Q3：整组 25 个 room 一次性读入；任何缺失/尺寸错误都让本组初始化失败（fail-closed）。
+    if (g_room_cache) {
+        free(g_room_cache);
+        g_room_cache = nullptr;
+    }
+    g_room_cache = static_cast<uint8_t*>(malloc(static_cast<size_t>(kRoomCount) * kBlobSize));
+    if (!g_room_cache) {
+        set_fault_locked(kFaultAssetMissing);
+        return false;
+    }
+    for (int r = 0; r < kRoomCount; ++r) {
+        char name[32];
+        snprintf(name, sizeof(name), "room_%02d.bin", r);
+        uint8_t* blob = nullptr;
+        size_t blob_len = 0;
+        if (!read_asset_from_dir_locked(dir, name, &blob, &blob_len)) {
+            HVS_LOGW("stage=hvs event=asset_missing name=%s dir=%s", name, dir);
+            set_fault_locked(kFaultAssetMissing);
+            return false;
+        }
+        if (blob_len != kBlobSize) {
+            HVS_LOGW("stage=hvs event=room_size_bad room=%d size=%zu dir=%s", r, blob_len, dir);
+            free(blob);
+            set_fault_locked(kFaultRoomSizeBad);
+            return false;
+        }
+        memcpy(g_room_cache + static_cast<size_t>(r) * kBlobSize, blob, kBlobSize);
+        free(blob);
+    }
+    HVS_LOGI("stage=hvs event=room_cache_ready count=%d bytes=%zu", kRoomCount,
+             static_cast<size_t>(kRoomCount) * kBlobSize);
     return true;
 }
 
@@ -427,27 +462,16 @@ bool ensure_init_locked() {
 
 bool ensure_room_locked() {
     if (g_loaded_room == g_room) return true;
-    if (!g_asset_dir[0] || !g_hrtf || !g_reverb) {
+    if (!g_asset_dir[0] || !g_hrtf || !g_reverb || !g_room_cache) {
         set_fault_locked(kFaultAssetMissing);
         return false;
     }
-    char name[64];
-    snprintf(name, sizeof(name), "room_%02d.bin", g_room);
-    uint8_t* blob = nullptr;
-    size_t blob_len = 0;
-    if (!read_asset_from_dir_locked(g_asset_dir, name, &blob, &blob_len)) {
-        HVS_LOGW("stage=hvs event=asset_missing name=%s dir=%s", name, g_asset_dir);
-        set_fault_locked(kFaultAssetMissing);
-        return false;
-    }
-    if (blob_len != kBlobSize) {
-        HVS_LOGW("stage=hvs event=room_size_bad room=%d size=%zu", g_room, blob_len);
-        free(blob);
+    if (g_room < 0 || g_room >= kRoomCount) {
+        HVS_LOGW("stage=hvs event=room_index_bad room=%d", g_room);
         set_fault_locked(kFaultRoomSizeBad);
         return false;
     }
-    memcpy(g_config, blob, kBlobSize);
-    free(blob);
+    memcpy(g_config, g_room_cache + static_cast<size_t>(g_room) * kBlobSize, kBlobSize);
     const uint64_t hp = reinterpret_cast<uint64_t>(g_hrtf);
     const uint64_t rp = reinterpret_cast<uint64_t>(g_reverb);
     memcpy(g_config + kParamBytes, &hp, sizeof(hp));

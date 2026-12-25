@@ -92,7 +92,7 @@ public final class HuaweiSmartAudioBridge {
     private static final int NOTIFY_ID = 0x48565301;
 
     private static volatile boolean qualityPreferred = true;
-    private static volatile int spatialMode;   // 0=OFF, 1=FOLLOW, 2=FIXED
+    static volatile int spatialMode;   // 0=OFF, 1=FOLLOW, 2=FIXED
     private static volatile int spatialRoom;
     // 蓝牙进程上报的 HVS 故障码与一次性通知状态（极昼D）。
     private static volatile int hvsFault;
@@ -104,7 +104,7 @@ public final class HuaweiSmartAudioBridge {
     private static int confirmedSpatialMode = -1;
     private static int confirmedSpatialRoom = -1;
     private static volatile Context appContext;
-    private static volatile Handler mainHandler;
+    static volatile Handler mainHandler;
     private static volatile boolean receiverRegistered;
     private static volatile WeakReference<Object> qualityViewRef;
     private static volatile WeakReference<Object> smartHdViewRef;
@@ -113,24 +113,9 @@ public final class HuaweiSmartAudioBridge {
     // 主页卡片刷新方法（原 X1()，用日志字符串 spatialAudioRoomState = %s 定位），用于把空间模式文本与选中态刷新出来。
     private static volatile Method spatialRefreshMethod;
 
-    // SPP 独占通道代理：SmartAudio 存在时由它独占 RFCOMM 1101（耳机侧只允许一条 SPP），
-    // 蓝牙进程的 MBB 让出通道，IMU 指令/四元数经 SmartAudio 的 SPP 转发（极昼D）。
-    private static volatile Object sppManager;
-    private static volatile boolean sppReady;
-    private static volatile Method sppConnectMethod;
-    private static volatile Method sppSendMethod;
-    private static volatile ExecutorService sppExecutor;
-    private static final Object sppRxLock = new Object();
-    private static byte[] sppRxBuf = new byte[0];
-    private static long sppConnectionEpoch;
-    private static long sppForwardedFrames;
-    private static long sppLastRetryAt;
-    private static long sppLastStateAt;
-    private static volatile int sppLastState = -1;
-    private static volatile boolean sppHeartbeatStarted;
     // HVS 流/Follow 状态与决策统一由蓝牙进程 L2hcMbbSpatial 持有；本进程只保留 UI 状态与 SPP 代理（极昼D）。
 
-    private static void log(String message) {
+    static void log(String message) {
         Log.w(TAG, message);
     }
 
@@ -148,7 +133,7 @@ public final class HuaweiSmartAudioBridge {
         try (DexKitBridge bridge = DexKitBridge.create(apkPath)) {
             installQualityHooks(xposed, bridge, loader);
             installSpatialHooks(xposed, bridge, loader);
-            installSppProxyHooks(xposed, bridge, loader);
+            HvsSmartAudioSppProxy.installSppProxyHooks(xposed, bridge, loader);
         } catch (Throwable error) {
             log("stage=smart_audio event=dexkit_error error=" + error);
         }
@@ -857,271 +842,6 @@ public final class HuaweiSmartAudioBridge {
                 + " setIndHvs=" + describe(setIndHvs) + " setIndHvsMbb=" + describe(setIndHvsFromMbb));
     }
 
-    // ---------------- SPP 数据通道代理（让 SmartAudio 独占 SPP，代理头追 IMU） ----------------
-
-    private static void installSppProxyHooks(XposedInterface xposed, DexKitBridge bridge, ClassLoader loader) {
-        // SPPDevice.r0(int)：Data connection State => ready/broken(SPP)
-        Method state = single(bridge, MethodMatcher.create()
-                .usingStrings("Data connection State => ready (SPP)")
-                .returnType("void")
-                .paramTypes("int"), loader, "spp_state_r0");
-        // SPPDevice.p0(byte[])：SPP 收到的原始字节统一入口
-        Method onData = single(bridge, MethodMatcher.create()
-                .usingStrings("dealWithData null == mChannel")
-                .returnType("void")
-                .paramTypes("byte[]"), loader, "spp_on_data_p0");
-        // SPPDevice.k()：开启连接（日志里仅剩 UUID 未配置分支）
-        Method connect = single(bridge, MethodMatcher.create()
-                .usingStrings("Please config UUID before connection")
-                .returnType("boolean")
-                .paramTypes(), loader, "spp_connect_k");
-        sppConnectMethod = connect;
-        Class<?> sppClass = state != null ? state.getDeclaringClass()
-                : (connect != null ? connect.getDeclaringClass() : null);
-        if (sppClass != null) {
-            // b0(byte[])->boolean 最终调用 SppManager.A(byte[]) 写 OutputStream。
-            Method send = findMethodByParams(sppClass, boolean.class, byte[].class);
-            if (send != null) {
-                send.setAccessible(true);
-                sppSendMethod = send;
-            }
-        }
-        if (state != null) {
-            xposed.hook(state).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        int value = Integer.parseInt(String.valueOf(chain.getArg(0)));
-                        Object result = chain.proceed();
-                        onSppStateChanged(chain.getThisObject(), value);
-                        return result;
-                    });
-        }
-        if (onData != null) {
-            xposed.hook(onData).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object arg = chain.getArg(0);
-                        if (arg instanceof byte[]) onSppRawData((byte[]) arg);
-                        return chain.proceed();
-                    });
-        }
-        log("stage=smart_audio_spp event=installed state=" + describe(state)
-                + " data=" + describe(onData) + " connect=" + describe(connect)
-                + " send=" + describe(sppSendMethod));
-    }
-
-    private static void onSppStateChanged(Object manager, int state) {
-        if (manager != null) sppManager = manager;
-        sppLastState = state;
-        sppLastStateAt = SystemClock.elapsedRealtime();
-        boolean ready = state == 3;
-        if (ready != sppReady) {
-            sppReady = ready;
-            if (ready) {
-                sppConnectionEpoch++;
-                synchronized (sppRxLock) {
-                    sppRxBuf = new byte[0];
-                }
-                log("stage=smart_audio_spp event=ready epoch=" + sppConnectionEpoch);
-            } else {
-                synchronized (sppRxLock) {
-                    sppRxBuf = new byte[0];
-                }
-                log("stage=smart_audio_spp event=not_ready state=" + state
-                        + " epoch=" + sppConnectionEpoch);
-            }
-            sendHeartbeat();
-        }
-    }
-
-    private static void sendHeartbeat() {
-        Context context = currentContext();
-        if (context == null) return;
-        try {
-            send(new Intent(ACTION_SPP_HEARTBEAT)
-                    .putExtra(EXTRA_SPP_READY, sppReady)
-                    .putExtra(EXTRA_SPP_EPOCH, sppConnectionEpoch)
-                    .putExtra(EXTRA_SPATIAL_MODE, spatialMode));
-        } catch (Throwable error) {
-            log("stage=smart_audio_spp event=heartbeat_error error=" + error);
-        }
-    }
-
-    private static void startSppHeartbeat(Handler handler) {
-        if (handler == null || sppHeartbeatStarted) return;
-        sppHeartbeatStarted = true;
-        handler.post(new Runnable() {
-            @Override public void run() {
-                sendHeartbeat();
-                maybeRetrySpp();
-                Handler h = mainHandler;
-                if (h != null) h.postDelayed(this, 1000L);
-            }
-        });
-    }
-
-    private static void maybeRetrySpp() {
-        if (sppReady) return;
-        Object manager = sppManager;
-        Method connect = sppConnectMethod;
-        if (manager == null || connect == null) return;
-        long now = SystemClock.elapsedRealtime();
-        if (now - sppLastRetryAt < 1500L) return;
-        // 正在连接中（state 1/2）时给状态机留 4 秒，避免不断重复创建；断链(0)后约 1.5 秒重试。
-        if (sppLastState > 0 && sppLastState != 3 && now - sppLastStateAt < 4000L) return;
-        sppLastRetryAt = now;
-        try {
-            connect.setAccessible(true);
-            Object result = connect.invoke(manager);
-            log("stage=smart_audio_spp event=retry state=" + sppLastState + " result=" + result);
-        } catch (Throwable error) {
-            log("stage=smart_audio_spp event=retry_error error=" + error);
-        }
-    }
-
-    private static void ensureSppExecutor() {
-        if (sppExecutor != null) return;
-        synchronized (HuaweiSmartAudioBridge.class) {
-            if (sppExecutor == null) {
-                sppExecutor = Executors.newSingleThreadExecutor(r -> {
-                    Thread t = new Thread(r, "smartaudio-spp-proxy");
-                    t.setDaemon(true);
-                    return t;
-                });
-            }
-        }
-    }
-
-    /**
-     * HVS-Q1：SmartAudio 进程不再持有 HvsImuPolicy / Follow / 重试状态，
-     * 只负责把蓝牙进程发来的帧写入独占的 SPP 通道并回传结果（极昼D）。
-     */
-    private static void onSppTxRequest(Intent intent) {
-        final long epoch = intent.getLongExtra(EXTRA_SPP_EPOCH, -1L);
-        final long txId = intent.getLongExtra(EXTRA_SPP_TX_ID, -1L);
-        final byte[] frame = intent.getByteArrayExtra(EXTRA_SPP_FRAME);
-        if (frame == null || frame.length == 0) return;
-        ensureSppExecutor();
-        ExecutorService ex = sppExecutor;
-        if (ex == null) {
-            sendProxyTxResult(epoch, txId, false);
-            return;
-        }
-        final long recvAt = SystemClock.elapsedRealtime();
-        log("stage=smart_audio_spp event=tx_request tx=" + txId + " len=" + frame.length);
-        try {
-            ex.execute(() -> {
-                long beginAt = SystemClock.elapsedRealtime();
-                log("stage=smart_audio_spp event=tx_begin tx=" + txId
-                        + " wait_ms=" + (beginAt - recvAt));
-                Object manager = sppManager;
-                Method sendMethod = sppSendMethod;
-                boolean ok = false;
-                if (sppReady && epoch == sppConnectionEpoch
-                        && manager != null && sendMethod != null) {
-                    ok = invokeSppSend(manager, sendMethod, frame);
-                } else {
-                    log("stage=smart_audio_spp event=proxy_tx_drop epoch=" + epoch
-                            + " want=" + sppConnectionEpoch
-                            + " ready=" + (sppReady ? 1 : 0));
-                }
-                log("stage=smart_audio_spp event=tx_done tx=" + txId + " ok=" + ok
-                        + " elapsed_ms=" + (SystemClock.elapsedRealtime() - beginAt));
-                sendProxyTxResult(epoch, txId, ok);
-            });
-        } catch (Throwable error) {
-            log("stage=smart_audio_spp event=proxy_tx_submit_error error=" + error);
-            sendProxyTxResult(epoch, txId, false);
-        }
-    }
-
-    private static void sendProxyTxResult(long epoch, long txId, boolean ok) {
-        send(new Intent(ACTION_SPP_TX_RESULT)
-                .putExtra(EXTRA_SPP_EPOCH, epoch)
-                .putExtra(EXTRA_SPP_TX_ID, txId)
-                .putExtra(EXTRA_SPP_TX_OK, ok));
-    }
-
-    private static boolean invokeSppSend(Object manager, Method sendMethod, byte[] frame) {
-        try {
-            Object result = sendMethod.invoke(manager, (Object) frame);
-            boolean ok = Boolean.TRUE.equals(result);
-            log("stage=smart_audio_spp event=tx ok=" + ok + " frame=" + L2hcMbbProtocol.hex(frame));
-            return ok;
-        } catch (Throwable error) {
-            log("stage=smart_audio_spp event=tx_error error=" + error);
-            return false;
-        }
-    }
-
-    /** 只做无状态拆帧并原样转发给蓝牙进程；协议解析与状态决策全部在蓝牙进程（极昼D）。 */
-    private static void onSppRawData(byte[] chunk) {
-        if (chunk == null || chunk.length == 0) return;
-        byte[][] frames;
-        synchronized (sppRxLock) {
-            byte[] merged = new byte[sppRxBuf.length + chunk.length];
-            System.arraycopy(sppRxBuf, 0, merged, 0, sppRxBuf.length);
-            System.arraycopy(chunk, 0, merged, sppRxBuf.length, chunk.length);
-            sppRxBuf = merged;
-            frames = splitMbbFramesLocked();
-        }
-        if (frames == null || frames.length == 0) return;
-        long epoch = sppConnectionEpoch;
-        Context context = currentContext();
-        if (context == null) return;
-        for (byte[] frame : frames) {
-            sppForwardedFrames++;
-            if (sppForwardedFrames == 1 || sppForwardedFrames % 200 == 0) {
-                log("stage=smart_audio_spp event=rx_forward n=" + sppForwardedFrames
-                        + " len=" + frame.length + " epoch=" + epoch);
-            }
-            send(new Intent(ACTION_SPP_RX)
-                    .putExtra(EXTRA_SPP_EPOCH, epoch)
-                    .putExtra(EXTRA_SPP_FRAME, frame));
-        }
-    }
-
-    private static byte[][] splitMbbFramesLocked() {
-        ArrayList<byte[]> out = new ArrayList<>();
-        int i = 0;
-        int len = sppRxBuf.length;
-        while (i < len) {
-            // 兼容 iConnect/Nearby 裸发的 2B 59 四元数包（无 5A 帧头，固定 26 字节），
-            // 包成标准帧后交给蓝牙进程的 CRC/四元数路径。
-            if (i + 4 <= len && L2hcMbbProtocol.isRawImuPrefix(sppRxBuf, i)) {
-                if (i + L2hcMbbProtocol.RAW_IMU_LEN > len) break;
-                byte[] raw = Arrays.copyOfRange(sppRxBuf, i, i + L2hcMbbProtocol.RAW_IMU_LEN);
-                out.add(L2hcMbbProtocol.wrapRawPayload(raw));
-                i += L2hcMbbProtocol.RAW_IMU_LEN;
-                continue;
-            }
-            if (i + 3 >= len) break;
-            if ((sppRxBuf[i] & 0xFF) != L2hcMbbProtocol.SOF) {
-                i++;
-                continue;
-            }
-            int payloadLen = ((sppRxBuf[i + 1] & 0xFF) << 8) | (sppRxBuf[i + 2] & 0xFF);
-            int total = payloadLen + 5;
-            if (total < 8 || total > 8192) {
-                i++;
-                continue;
-            }
-            if (i + total > len) break;
-            out.add(Arrays.copyOfRange(sppRxBuf, i, i + total));
-            i += total;
-        }
-        if (i > 0) {
-            if (i >= len) {
-                sppRxBuf = new byte[0];
-            } else {
-                sppRxBuf = Arrays.copyOfRange(sppRxBuf, i, len);
-            }
-        }
-        if (sppRxBuf.length > 16384) {
-            // 防御性保护：异常数据不要让缓冲无限增长。
-            sppRxBuf = Arrays.copyOfRange(sppRxBuf, sppRxBuf.length - 4096, sppRxBuf.length);
-        }
-        return out.toArray(new byte[0][]);
-    }
-
     private static void onUserSpatialMode(int mode) {
         if (mode < 0 || mode > 2) return;
         spatialMode = mode;
@@ -1260,7 +980,7 @@ public final class HuaweiSmartAudioBridge {
                     return;
                 }
                 if (ACTION_SPP_TX.equals(intent.getAction())) {
-                    onSppTxRequest(intent);
+                    HvsSmartAudioSppProxy.onSppTxRequest(intent);
                     return;
                 }
                 boolean pref = intent.getBooleanExtra(EXTRA_QUALITY_PREFERRED, qualityPreferred);
@@ -1294,8 +1014,8 @@ public final class HuaweiSmartAudioBridge {
                 refreshUi();
             }
         }, stateFilter, null, handler, Context.RECEIVER_EXPORTED);
-        ensureSppExecutor();
-        startSppHeartbeat(handler);
+        HvsSmartAudioSppProxy.ensureSppExecutor();
+        HvsSmartAudioSppProxy.startSppHeartbeat(handler);
         sendQuery();
     }
 
@@ -1345,7 +1065,7 @@ public final class HuaweiSmartAudioBridge {
         send(new Intent(ACTION_QUERY));
     }
 
-    private static void send(Intent intent) {
+    static void send(Intent intent) {
         Context context = currentContext();
         if (context == null) return;
         try {
@@ -1357,7 +1077,7 @@ public final class HuaweiSmartAudioBridge {
         }
     }
 
-    private static Context currentContext() {
+    static Context currentContext() {
         Context context = appContext;
         if (context != null) return context;
         return ActivityThread.currentApplication();
@@ -1373,7 +1093,7 @@ public final class HuaweiSmartAudioBridge {
 
     // ---------------- 反射 / DexKit 辅助 ----------------
 
-    private static Method single(DexKitBridge bridge, MethodMatcher matcher, ClassLoader loader,
+    static Method single(DexKitBridge bridge, MethodMatcher matcher, ClassLoader loader,
                                  String what) {
         try {
             MethodDataList found = bridge.findMethod(FindMethod.create().matcher(matcher));
@@ -1395,7 +1115,7 @@ public final class HuaweiSmartAudioBridge {
         }
     }
 
-    private static String describe(Method method) {
+    static String describe(Method method) {
         return method == null ? "null" : method.getDeclaringClass().getName() + "." + method.getName();
     }
 
@@ -1459,7 +1179,7 @@ public final class HuaweiSmartAudioBridge {
         return null;
     }
 
-    private static Method findMethodByParams(Class<?> cls, Class<?> returnType, Class<?>... params) {
+    static Method findMethodByParams(Class<?> cls, Class<?> returnType, Class<?>... params) {
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
             for (Method method : c.getDeclaredMethods()) {
                 if (method.getReturnType() != returnType) continue;
