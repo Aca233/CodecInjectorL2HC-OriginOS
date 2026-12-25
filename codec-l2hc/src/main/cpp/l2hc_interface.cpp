@@ -56,6 +56,29 @@ uint32_t g_ladder_size = 0;
 // 说明音频已恢复，不必再走物理断连重连（后者中断 2-3 秒更慢）。
 uint64_t g_last_emit_us = 0;
 
+// 最近一次收到非静音 PCM 块的单调时刻（微秒，0=尚无）。
+// A2DP 在播放器暂停后还会继续喂约 3 秒的静音 PCM 才 suspend，
+// 若用「最后一帧」计时，暂停时长会被吃掉约 2.8 秒，导致 2B58 Follow
+// 的 1900ms 门槛实际变成 4~5 秒（极昼D）。
+// 这里单独记录非静音块时间，供 HVS 播放起停检测使用；g_last_emit_us 语义不变。
+uint64_t g_last_audible_us = 0;
+bool g_pcm_silent = true;
+uint64_t g_silence_start_us = 0;
+uint32_t g_silence_count = 0;
+
+bool pcm_block_is_silent(const uint8_t* data, uint32_t bytes) {
+    uint32_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t v = 0;
+        memcpy(&v, data + i, sizeof(v));
+        if (v != 0) return false;
+    }
+    for (; i < bytes; ++i) {
+        if (data[i] != 0) return false;
+    }
+    return true;
+}
+
 // 自适应（档位 0）调参。源每 slot 写 10 ms 帧；一次 AVDT_WriteReq 失败
 // 意味着 ACL 写路径拥塞。持续失败就快速降档，长时间无失败才升一档。
 //
@@ -191,6 +214,9 @@ uint32_t raw_read_logs;
 
 void reset() {
     pcm_fill = 0;
+    __atomic_store_n(&g_last_audible_us, 0ULL, __ATOMIC_RELAXED);
+    g_pcm_silent = true;
+    g_silence_start_us = 0;
     previous_tick = 0;
     pacing_clock = 0;
     catchup_frames = 0;
@@ -377,6 +403,27 @@ void send_frames(uint64_t /*timestamp_us*/) {
             if (pcm_fill < block_bytes) break;  // 真的短读：保留部分数据，不推进时钟
         }
 
+        // 静音块只用于 HVS 播放起停计时：A2DP 暂停后的尾部静音不算播放。
+        if (pcm_block_is_silent(pcm, block_bytes)) {
+            if (!g_pcm_silent) {
+                g_pcm_silent = true;
+                g_silence_start_us = now;
+                ++g_silence_count;
+                info("pcm_silence", 1, static_cast<int>(g_silence_count));
+            }
+        } else {
+            if (g_pcm_silent) {
+                if (g_silence_start_us != 0) {
+                    const uint64_t gap_ms = now > g_silence_start_us
+                            ? (now - g_silence_start_us) / 1000 : 0;
+                    info("pcm_silence", 0, static_cast<int>(gap_ms));
+                }
+                g_pcm_silent = false;
+                g_silence_start_us = 0;
+            }
+            __atomic_store_n(&g_last_audible_us, now, __ATOMIC_RELAXED);
+        }
+
         alignas(8) uint8_t spatial_pcm[kMaxPcmBytes];
         const uint8_t* encode_pcm = pcm;
         if (hvs::process_24bit(pcm, spatial_pcm,
@@ -476,6 +523,15 @@ uint32_t active_bitrate_kbps() {
 // 长时间不回落说明栈停了 PCM 采集线程、需要物理重连兜底。
 uint32_t ms_since_last_frame() {
     const uint64_t last = __atomic_load_n(&g_last_emit_us, __ATOMIC_RELAXED);
+    if (last == 0) return 0xffffffffu;
+    const uint64_t now = now_us();
+    if (now <= last) return 0;
+    const uint64_t delta_ms = (now - last) / 1000;
+    return delta_ms > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(delta_ms);
+}
+
+uint32_t ms_since_last_audible() {
+    const uint64_t last = __atomic_load_n(&g_last_audible_us, __ATOMIC_RELAXED);
     if (last == 0) return 0xffffffffu;
     const uint64_t now = now_us();
     if (now <= last) return 0;

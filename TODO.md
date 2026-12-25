@@ -20,7 +20,7 @@
 
 > 方案见 `docs/hvs-quality-refactor-plan.md`。本组不改 HVS 协议/四元数/room 映射/Hiecho scene。
 
-- [ ] **HVS-Q1 状态所有权统一（Phase 1，主要改动）**
+- [ ] **HVS-Q1 状态所有权统一（Phase 1，主要改动）** — 主要架构已实现：SmartAudio 纯代理、蓝牙进程唯一 `hvsImu`；待拆 `HvsSppRouter`/补单测并进行真机与 SSC 回归验收
   - 蓝牙进程 `HvsController`/`HvsImuController` 成为唯一决策源；SmartAudio 删除本地 `HvsImuPolicy`、Follow/Stop/recenter 决策和 IMU 重试，只保留 UI + SPP 代理 + 无状态拆帧/转帧。
   - 蓝牙进程新增 `HvsSppRouter`（MBB 直连 / SmartAudio 代理），TX/RX 带 `epoch + txId`；owner 切换、重连、目标变化时 `epoch++` 并清旧 pending。
   - 验证：SmartAudio 持有 SPP、被杀/重开/让权、MBB 接管、双连 SSC+L2HC 下，一次 Follow 序列只有一个发送方；暂停 <1900ms 保持、>=1900ms 重置原点不回归；新增 router/epoch 单测。

@@ -85,6 +85,14 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeMsSinceLastFrame(JN
     return static_cast<jint>(ms > 0x7fffffffu ? 0x7fffffff : ms);
 }
 
+// 距最近一次非静音 PCM 的毫秒数（0xffffffff=尚无）。HVS 用它判断真实播放起停，
+// 避免把 A2DP 暂停后约 3 秒尾部静音算进播放时长。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeMsSinceLastAudible(JNIEnv*, jclass) {
+    const uint32_t ms = l2hc::ms_since_last_audible();
+    return static_cast<jint>(ms > 0x7fffffffu ? 0x7fffffff : ms);
+}
+
 // ---- 高清空间音频 HVS 1.5 调试/控制接口（极昼D） ----
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsEnabled(JNIEnv*, jclass,
@@ -182,6 +190,11 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsTargetAddr(
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jboolean JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsRecenter(JNIEnv*, jclass) {
     return l2hc::hvs::recenter() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsMarkFollowAck(JNIEnv*, jclass) {
+    l2hc::hvs::mark_follow_ack();
 }
 
 // 发送 Hiecho AudioMgmt 场景请求（msgid 2）。官方空间低延迟模式在 2B58 Follow

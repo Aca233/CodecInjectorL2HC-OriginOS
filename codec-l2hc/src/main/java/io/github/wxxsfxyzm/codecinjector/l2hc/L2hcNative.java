@@ -49,6 +49,7 @@ final class L2hcNative {
      * 采样率切换后用它判断 reconfig 是否让音频恢复：帧持续输出则不必物理重连。
      */
     static native int nativeMsSinceLastFrame();
+    static native int nativeMsSinceLastAudible();
 
     // ---- 高清空间音频 HVS 1.5（极昼D） ----
     static native void nativeSetHvsEnabled(boolean enabled);
@@ -77,4 +78,5 @@ final class L2hcNative {
 
     /** 重新初始化 HVS 算法内部姿态状态，暂停后重新 Follow 时归零（极昼D）。 */
     static native boolean nativeHvsRecenter();
+    static native void nativeHvsMarkFollowAck();
 }

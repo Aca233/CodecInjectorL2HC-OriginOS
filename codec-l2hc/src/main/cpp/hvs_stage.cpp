@@ -109,6 +109,7 @@ int g_warned_room = -2;
 int g_warned_apply = 0;
 float g_quat[4] = {1.0f, 0.0f, 0.0f, 0.0f};
 bool g_log_quat_after_recenter = false;
+int g_log_quat_after_follow = 0;
 
 int32_t g_in_fifo[kFifoFrames * kChannels];
 size_t g_in_frames = 0;
@@ -694,9 +695,21 @@ void set_quaternion(float w, float x, float y, float z) {
     memcpy(g_quat, q, sizeof(g_quat));
     if (g_log_quat_after_recenter) {
         g_log_quat_after_recenter = false;
-        HVS_LOGI("stage=hvs event=q_after_recenter w=%.4f x=%.4f y=%.4f z=%.4f",
+        HVS_LOGI("stage=hvs event=q_after_follow_sent w=%.4f x=%.4f y=%.4f z=%.4f",
                  g_quat[0], g_quat[1], g_quat[2], g_quat[3]);
     }
+    if (g_log_quat_after_follow > 0) {
+        --g_log_quat_after_follow;
+        if ((g_log_quat_after_follow % 6) == 0) {
+            HVS_LOGI("stage=hvs event=q_after_follow_ack left=%d w=%.4f x=%.4f y=%.4f z=%.4f",
+                     g_log_quat_after_follow, g_quat[0], g_quat[1], g_quat[2], g_quat[3]);
+        }
+    }
+}
+
+void mark_follow_ack() {
+    std::lock_guard<std::mutex> lock(g_quat_lock);
+    g_log_quat_after_follow = 60;
 }
 
 void begin_stream(uint32_t sample_rate) {
@@ -712,26 +725,19 @@ void end_stream() {
 
 bool recenter() {
     std::lock_guard<std::mutex> lock(g_lock);
+    // 对齐官方：AAM 收到 Follow/ACK 只改 imuMode，不重初始化 HVS、不重灌 room、不清音频 FIFO；
+    // 原点重置依赖耳机 Follow 后上报的新四元数，手机侧只记录诊断日志（极昼D）。
     {
         std::lock_guard<std::mutex> qlock(g_quat_lock);
-        g_quat[0] = 1.0f;
-        g_quat[1] = g_quat[2] = g_quat[3] = 0.0f;
         g_log_quat_after_recenter = true;
     }
-    reset_stream_locked();
     if (!g_ready || !g_state || !g_scratch) {
-        HVS_LOGI("stage=hvs event=recenter ready=0");
+        HVS_LOGI("stage=hvs event=recenter ready=0 path=official_noop");
         return true;
     }
-    if (!reinit_algorithm_locked()) {
-        HVS_LOGW("stage=hvs event=recenter_init_failed fault=%s",
-                 fault_name_internal(g_fault.load()));
-        return false;
-    }
-    const bool room_ok = ensure_room_locked();
-    restore_upmix_window_tables_locked();
-    HVS_LOGI("stage=hvs event=recenter ready=1 room=%d room_ok=%d", g_room, room_ok ? 1 : 0);
-    return room_ok;
+    HVS_LOGI("stage=hvs event=recenter ready=1 path=official_noop room=%d loaded=%d",
+             g_room, g_loaded_room);
+    return true;
 }
 
 bool process_24bit(const uint8_t* in, uint8_t* out, size_t frames, uint32_t sample_rate) {
