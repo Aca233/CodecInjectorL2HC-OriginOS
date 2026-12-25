@@ -92,7 +92,7 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
     ②移除 → L2HC 默认不可用，等独立项目产出洁净室 so。**不自顾动手。**
   - 决策后验收：若选②，`git ls-files | grep libl2hcV2` 为空且 APK 无专有 so。
 
-- [ ] **R1.2 so 加载路径收窄到单一固定位置**
+- [x] **R1.2 so 加载路径收窄到单一固定位置** — 已实现（2026-12-25 核对）：默认仅 `/data/misc/bluetooth/libl2hcV2.so`（外置优先）+ 内置 sibling；旧 fallback 数组仅在 `kExternalSoFirst=false` 回退分支不可达
   - 现状：`codec-l2hc/src/main/cpp/l2hc_vendor.cpp:30-36` `kFallbackPaths[]` 依次探
     `/system/lib64`、`/data/misc/bluetooth`、`/data/adb/modules/l2hc17/...`、
     `/data/adb/modules/l2hc/...`、`/data/local/tmp/`；再加 `:40-52` `sibling_path()`
@@ -147,7 +147,7 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
     无 `startSession A2DP_SOFTWARE_ENCODING_DATAPATH` 的我们侧打点；音频不中断、不回到扬声器。
     L2HC 48↔96 仍按 `docs/codec-switch-fix-plan.md` 命中且有声。
 
-- [ ] **R2.3 其余公共 hook 逐条过一遍"非 L2HC 短路"**
+- [x] **R2.3 其余公共 hook 逐条过一遍"非 L2HC 短路"** — 已满足（2026-12-25 核对）：`VendorDispatch`、`route_codec_info`、`route_set_codec_config` 均先按 `codec_for_index/info` 命中本模块插件，否则走 original 且不打点
   - 范围：`vendor_dispatch.cpp`、`stack.cpp:364-433` 的 `route_codec_info` /
     `route_set_codec_config`、`:255-264` `observe_init`、`:368` `route_codec_info` 的
     `codec_for_index` 分支。逐条确认非本模块 codec 走 original、不打点、不改写 config。
