@@ -896,7 +896,9 @@ public final class L2hcMbbSpatial {
         }
         if (!hvsEnabled || hvsMode != 1 || !imu.policy().isStreamActive()) return;
         if (imu.policy().isFollowPending()) return;
-        if (imu.policy().imuMode() == 1 && !imu.policy().needsFollow(SystemClock.elapsedRealtime())) return;
+        // 2B25 会周期性重复上报；已确认在追踪且无 pending 时直接忽略，
+        // 不能再用 needsFollow()（长时间播放后 recenterGapElapsed 恒为 true）。
+        if (imu.policy().imuMode() == 1) return;
         if (imu.writeImuReport(s, true, "wear_both", true)) {
             imu.recenterAfterFollow("wear_both", -1L);
         }
