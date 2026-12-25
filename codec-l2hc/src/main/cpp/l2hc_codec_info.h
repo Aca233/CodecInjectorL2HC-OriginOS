@@ -86,7 +86,7 @@ void make_config_cie(uint8_t* out);
 // 该 profile 的配置；对方不支持时返回 false。
 // want_hz：框架显式请求的采样率（44100/48000/88200/96000，0=无请求）。
 // 只有在对方 CIE 声明了该档时才采用；192000 等编码器不支持的值被忽略。
-// 无请求时回落到对方声明的 48k > 88.2k > 44.1k > 96k。
+// 无请求时按对方声明取最高档（96k > 88.2k > 48k > 44.1k）。
 bool make_config_for_rate(const uint8_t* peer, uint8_t* out, uint32_t want_hz);
 // 兼容旧重载：prefer_96k=true 等价 want_hz=96000，false 等价无请求。
 bool make_config(const uint8_t* peer, uint8_t* out, bool prefer_96k);

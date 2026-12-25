@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.8 (2026-12-25)
+
+- **Huawei HVS 1.5 高清空间音频**：L2HC 2.0 下支持头部追踪、固定/跟随模式、声场预设与原点重置；
+  SmartAudio 仅作无状态 UI/SPP 代理，蓝牙进程为唯一状态源。
+- 对齐官方行为：`2B25` 佩戴门控（非双耳仅本地清跟踪、双耳恢复立即 Follow）、`2B A7` 默认 5 字节短帧、
+  `order==-1` 只发一次 `2B58 00` 且不关 SPP、HID 异常经 native 事件回传统一处理。
+- 稳定性/清理：修复长暂停与模式切换原点重置、Follow ACK/Stop ACK 误判、房间切换重置原点；
+  新增 HVS 资产缺失 fail-closed、目标设备清除/重登记 debug 入口；清理旧 so 路径回退、echo 日志噪声，
+  栈镜像路径改为动态解析，native codec info 夹具修复。
+
 ## 1.0.7 (2026-12-15)
 
 - **Head tracking recenters adaptively** (Galaxy Buds and AirPods), after Apple's "bleed to zero"

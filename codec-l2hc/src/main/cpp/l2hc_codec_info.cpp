@@ -201,7 +201,7 @@ bool make_config_for_rate(const uint8_t* peer, uint8_t* out, uint32_t want_hz) {
 }
 
 bool make_config(const uint8_t* peer, uint8_t* out, bool prefer_96k) {
-    return make_config_for_rate(peer, out, prefer_96k ? 96000 : 0);
+    return make_config_for_rate(peer, out, prefer_96k ? 96000 : 48000);
 }
 
 }  // namespace l2hc
