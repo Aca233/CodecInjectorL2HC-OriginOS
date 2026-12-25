@@ -101,7 +101,7 @@
   - 做法：增加方法名/类名/日志字符串/调用上下文约束，匹配不唯一时记录并跳过（fail-closed）。
   - 验收：构造/注入同名同参多方法时只命中预期；SmartAudio 页面联动正常。
 
-### P2 — 清理与跨版本加固
+### P2 — 清理、代码质量与跨版本加固
 
 - [ ] **M14 `stack.cpp` `+0x1fe` 偏移增加跨版本保护**
   - 文件：`core/src/main/cpp/stack.cpp`（`route_start_req`）。
@@ -114,6 +114,24 @@
   - 现状：开关关闭后大段物理重连逻辑成为死代码，长期存在 bit-rot 风险。
   - 做法：确认保留为实验回退还是删除/归档；若保留，在文档和日志中明确。
   - 验收：代码路径与开关语义一致，无未使用的隐藏入口。
+
+- [ ] **M16 消除 `L2hcSettingsQualityBridge` 的隐式安装顺序与 50ms 锚点依赖**
+  - 文件：`L2hcSettingsQualityBridge.java`（约 87–117 行）及设置页 feature 注册顺序相关代码。
+  - 现状：质量桥假设 SSC bridge 先安装，并以 SSC 项的 order 为锚点、延时 50ms 查找；若 feature 注册顺序变化、SSC bridge 改名或安装失败，会退回以 LDAC 为锚点，属于跨维护脆弱点。
+  - 做法：改为显式 feature/稳定 key 查找，不依赖注册顺序和固定 delay；失败时记录明确日志并保持 SSC 原设置项不变。
+  - 验收：调整 feature 顺序或临时缺失 SSC bridge 时，L2HC 质量项仍挂在预期分组且不影响 SSC 设置项。
+
+- [ ] **M17 收敛超大文件与单文件编排复杂度**
+  - 文件：`L2hcFeature.java`（约 871 行）、`L2hcMbbSpatial.java`（约 924 行）、`HvsSmartAudioUiHooks.java`（约 829 行）、`HvsController.java`（约 625 行）、`codec-l2hc/src/main/cpp/hvs_stage.cpp`（约 855 行）。
+  - 现状：HVS 功能已拆出部分类，但上述文件仍承担大量反射、状态编排或 native 分支，阅读、审查和回滚成本偏高。
+  - 做法：按职责继续拆分为小状态类/纯函数（不改变协议与 hook 顺序），补齐现有单测覆盖；纯重构单独提交，不与行为修复混在一起。
+  - 验收：核心文件行数与职责明显下降；现有单测、native 夹具和真机行为结果不变。
+
+- [ ] **M18 明确合 main 时调查性文档与 `build-g.sh` 的去留**
+  - 文件：`docs/*`（`PR-DRAFT.md`、`PR-FULL.md`、`RELEASE-NOTES-draft.md`、`HANDOVER.md` 等约 30 个调查文档）、`build-g.sh`。
+  - 现状：不影响运行，但包含大量过程性/一次性调查内容，合入 main 后容易形成过期说明和维护噪声。
+  - 做法：区分必须保留的设计/对齐/测试文档与过程档案；过程档案迁出或归档，保留精简索引；明确 `build-g.sh` 是本地环境脚本还是可复用构建脚本。
+  - 验收：main 上只保留当前有效文档与可执行构建说明，历史调查内容仍可在分支或归档中追溯。
 
 ## space 分支 HVS 收尾待办（2026-12-24，极昼D）
 
