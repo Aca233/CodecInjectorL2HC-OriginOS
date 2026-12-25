@@ -62,6 +62,7 @@ std::atomic<uint32_t> g_frames{0};
 std::atomic<uint32_t> g_seen_259{0};
 std::atomic<bool> g_parse_failed_logged{false};
 std::atomic<bool> g_order_bad{false};
+std::atomic<bool> g_order_abnormal_pending{false};
 std::atomic<uint64_t> g_target_addr{kNoTargetAddr};
 std::atomic<bool> g_resuming{false};
 HhCoData original_co_data = nullptr;
@@ -299,11 +300,13 @@ void hook_bta_hh_co_data(uint8_t handle, uint8_t* data, uint16_t len) {
                     // HVS-A3：order==-1 表示 IMU 异常/未就绪；与官方一致不写 identity
                     // （避免“恢复瞬间”出现假朝向），只记录并停止喂入本帧，后续有效帧恢复（极昼D）。
                     if (!g_order_bad.exchange(true)) {
+                        g_order_abnormal_pending.store(true, std::memory_order_release);
                         port::info("hvs_hid_order_abnormal", order,
                                    static_cast<int>(seen));
                     }
                 } else {
                     if (g_order_bad.exchange(false)) {
+                    g_order_abnormal_pending.store(false, std::memory_order_release);
                         port::info("hvs_hid_order_recovered", order,
                                    static_cast<int>(seen));
                     }
@@ -445,6 +448,10 @@ bool install(const port::StackApi& stack) {
     g_installed.store(true);
     port::info("hvs_hid_installed", 0, 0);
     return true;
+}
+
+bool take_order_abnormal() {
+    return g_order_abnormal_pending.exchange(false, std::memory_order_acq_rel);
 }
 
 }  // namespace hvs_hid

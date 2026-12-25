@@ -458,7 +458,8 @@ public final class L2hcMbbSpatial {
                             } else {
                                 // lastStopAt 在恢复后不会清零，不能用 recenterGapElapsed 判断；
                                 // 长暂停 Follow 已在流启动/session_ready 处理，这里只补 imuMode!=1 的情况。
-                                if (imu.policy().imuMode() != 1 && !imu.policy().isFollowPending()) {
+                                if (imu.policy().imuMode() != 1 && !imu.policy().isFollowPending()
+                                        && imu.canFollowNow("state_sync")) {
                                     if (imu.writeImuReport(s, true, "hvs_state", true)) {
                                         log("event=state_sync_imu_on reason=hvs_state pending=1");
                                     }
@@ -531,6 +532,7 @@ public final class L2hcMbbSpatial {
             imu.policy().onImuOff(true);
         } else {
             imu.policy().resetFollow();
+        imu.policy().clearWear();
         }
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
@@ -612,6 +614,7 @@ public final class L2hcMbbSpatial {
     private void trackLoop(long gen, String mac) {
         boolean ownerAnnounced = false;
         while (isCurrent(gen, mac)) {
+            pollHidImuAbnormal();
             boolean owned = isOwnedBySmartAudio();
             if (owned != ownerAnnounced) {
                 ownerAnnounced = owned;
@@ -858,6 +861,19 @@ public final class L2hcMbbSpatial {
         handleWearFrame(new L2hcMbbProtocol.WearState(left != 0, right != 0), activeSession);
     }
 
+    /** HID 通道的 order==-1 经 native 计数异步转进同一异常处理状态机（不依赖 SPP 同帧，极昼D）。 */
+    private void pollHidImuAbnormal() {
+        if (!L2hcNative.nativeTakeHidImuAbnormal()) return;
+        submitStreamTask(() -> {
+            log("event=imu_abnormal path=hid order=-1");
+            if (hvsEnabled && hvsMode == 1 && imu.policy().isFollowActiveOrPending()) {
+                HvsMbbSession s = activeSession;
+                imu.writeImuReport(isOwnedBySmartAudio() ? null : s, false,
+                        "imu_abnormal_hid", false);
+            }
+        });
+    }
+
     /** debug：经同一异常路径注入 order==-1 帧，用于验证不关 SPP 且可恢复。 */
     void debugInjectImuAbnormal() {
         byte[] fake = new byte[]{0x5A, 0x00, 0x18, 0x00, 0x2B, 0x59, 0x01, 0x04,
@@ -873,7 +889,7 @@ public final class L2hcMbbSpatial {
                 + " right=" + (state.rightWorn ? 1 : 0) + " both=" + (state.bothWorn() ? 1 : 0));
         if (!state.bothWorn()) {
             if (imu.policy().isFollowActiveOrPending()) {
-                imu.policy().onImuOff(false);
+                imu.clearFollowLocal();
                 log("event=wear_lost_local imu_mode=0 no_wire_stop=1");
             }
             return;

@@ -30,6 +30,16 @@ final class HvsImuController {
         return false;
     }
 
+    /** 本地停止本轮跟踪（例如佩戴变单耳）：清 policy 和待执行 recenter，但不发 2B58 00。 */
+    void clearFollowLocal() {
+        synchronized (this) {
+            pendingRecenterTxId = -1L;
+            pendingRecenterPath = null;
+            pendingRecenterSinceStop = -1L;
+        }
+        policy.onImuOff(false);
+    }
+
     boolean writeImuReport(boolean on, String reason, boolean newSequence) {
         return writeImuReport(owner.activeSession, on, reason, newSequence);
     }

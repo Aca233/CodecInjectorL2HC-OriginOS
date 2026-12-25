@@ -79,4 +79,6 @@ final class L2hcNative {
     /** 重新初始化 HVS 算法内部姿态状态，暂停后重新 Follow 时归零（极昼D）。 */
     static native boolean nativeHvsRecenter();
     static native void nativeHvsMarkFollowAck();
+    /** HID 通道是否出现新的 order==-1 异常（消费后清零，极昼D）。 */
+    static native boolean nativeTakeHidImuAbnormal();
 }

@@ -192,6 +192,11 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsRecenter(JNIEnv*
     return l2hc::hvs::recenter() ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jboolean JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeTakeHidImuAbnormal(JNIEnv*, jclass) {
+    return l2hc::hvs_hid::take_order_abnormal() ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeHvsMarkFollowAck(JNIEnv*, jclass) {
     l2hc::hvs::mark_follow_ack();
