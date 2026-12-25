@@ -81,7 +81,7 @@ public final class L2hcMbbSpatial {
     final HvsSppRouter sppRouter = new HvsSppRouter(SystemClock::elapsedRealtime);
     private long imuReportCount;
     private long lastBulkRxLogAt;
-    private static final boolean includeOsVersionTlv = true;
+    private volatile boolean includeOsVersionTlv = false;
 
     private L2hcMbbSpatial() {
     }
@@ -111,6 +111,12 @@ public final class L2hcMbbSpatial {
         }
         if (hvsEnabled) startPlaybackActivityWatch();
         log("event=configured a7_tlv=" + includeOsVersionTlv);
+    }
+
+    /** HVS-A2：默认 5 字节短帧；仅 debug 对比时通过广播打开 OS 版本 TLV（极昼D）。 */
+    void setA7IncludeOsTlv(boolean on) {
+        includeOsVersionTlv = on;
+        log("event=a7_tlv_config on=" + (on ? 1 : 0));
     }
 
     public void updateHvsState(boolean enabled, int mode) {
@@ -197,7 +203,7 @@ public final class L2hcMbbSpatial {
             if (!hvsEnabled || hvsMode != 1) return;
             long now = SystemClock.elapsedRealtime();
             long sinceStop = imu.policy().sinceStop(now);
-            if (imu.policy().needsFollow(now)) {
+            if (imu.policy().needsFollow(now) && imu.canFollowNow("stream_start")) {
                 // 恢复旧版有效时序：Follow 发出后立即同步 recenter，保证发生在新的 2B59 流之前。
                 // ACK/首个 order==1 仍只负责把 imuMode 置 1（极昼D）。
                 if (imu.writeImuReport(true, "hvs_stream_start", true)) {
@@ -578,6 +584,7 @@ public final class L2hcMbbSpatial {
                 return;
             }
             if (!hvsEnabled || hvsMode != 1 || !imu.policy().isStreamActive()) return;
+            if (!imu.canFollowNow("proxy_handshake")) return;
             if (imu.policy().imuMode() == 1 && !imu.policy().isFollowPending()) {
                 log("event=imu_proxy_on_skipped reason=already_on");
                 return;
@@ -648,7 +655,8 @@ public final class L2hcMbbSpatial {
                         + " frame=" + L2hcMbbProtocol.hex(a7));
                 if (explicitTracking) {
                     imu.writeImuReport(session, true, "explicit", true);
-                } else if (hvsEnabled && hvsMode == 1 && imu.policy().isStreamActive()) {
+                } else if (hvsEnabled && hvsMode == 1 && imu.policy().isStreamActive()
+                        && imu.canFollowNow("session_ready")) {
                     long now = SystemClock.elapsedRealtime();
                     long sinceStop = imu.policy().sinceStop(now);
                     if (imu.policy().needsFollow(now)) {
@@ -751,7 +759,7 @@ public final class L2hcMbbSpatial {
                 return;
             }
             if (rep.isAbnormal()) {
-                handleImuAbnormal(frame);
+                handleImuAbnormal(frame, s);
                 return;
             }
             // AAM16 SpatialAudioApi.c0：order==1 也会确认 Follow 成功，即使 2B58 ACK 丢失
@@ -794,6 +802,7 @@ public final class L2hcMbbSpatial {
         if (cmd == L2hcMbbProtocol.CMD_WEAR_NOTIFY) {
             log("event=rx_wear crc=" + (crcOk ? 1 : 0) + " raw="
                     + L2hcMbbProtocol.hex(frame));
+            if (crcOk) handleWearFrame(L2hcMbbProtocol.parseWear(frame), s);
             return;
         }
         if (frame.length > 64) {
@@ -828,11 +837,34 @@ public final class L2hcMbbSpatial {
         log("event=a7_query_reply state=" + state + " ok=" + ok + " reason=" + reason);
     }
 
-    private void handleImuAbnormal(byte[] frame) {
+    private void handleImuAbnormal(byte[] frame, HvsMbbSession s) {
         log("event=imu_abnormal order=-1 raw=" + L2hcMbbProtocol.hex(frame));
         if (hvsEnabled && hvsMode == 1 && imu.policy().isFollowActiveOrPending()) {
-            // 与官方 / 旧桥接一致：异常时停止本次上报；不再销毁整个跟踪线程（极昼D）。
-            imu.writeImuReport(null, false, "imu_abnormal", false);
+            // HVS-A3：首次异常只停止本轮跟踪并发送一次 2B58 00；不写 identity、不关闭 SPP，
+            // 后续有效 order==1 帧仍可重新确认并恢复（极昼D）。
+            imu.writeImuReport(s, false, "imu_abnormal", false);
+        }
+    }
+
+    /** HVS-A1/A4：统一解析 2B25 佩戴状态；非双耳仅本地清 imuMode（不发 2B58 00），
+     * 恢复双耳且流仍活跃时立即 Follow，去掉旧 800ms 强制同步（极昼D）。 */
+    private void handleWearFrame(L2hcMbbProtocol.WearState state, HvsMbbSession s) {
+        if (state == null) return;
+        imu.policy().onWear(state.leftWorn, state.rightWorn);
+        log("event=wear_state left=" + (state.leftWorn ? 1 : 0)
+                + " right=" + (state.rightWorn ? 1 : 0) + " both=" + (state.bothWorn() ? 1 : 0));
+        if (!state.bothWorn()) {
+            if (imu.policy().isFollowActiveOrPending()) {
+                imu.policy().onImuOff(false);
+                log("event=wear_lost_local imu_mode=0 no_wire_stop=1");
+            }
+            return;
+        }
+        if (!hvsEnabled || hvsMode != 1 || !imu.policy().isStreamActive()) return;
+        if (imu.policy().isFollowPending()) return;
+        if (imu.policy().imuMode() == 1 && !imu.policy().needsFollow(SystemClock.elapsedRealtime())) return;
+        if (imu.writeImuReport(s, true, "wear_both", true)) {
+            imu.recenterAfterFollow("wear_both", -1L);
         }
     }
 

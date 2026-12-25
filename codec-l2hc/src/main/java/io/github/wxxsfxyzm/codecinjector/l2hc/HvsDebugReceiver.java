@@ -25,6 +25,7 @@ import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_DEBUG_CANDIDATE --es mac AA:BB:CC:DD:EE:FF --es name ""
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TARGET_CLEAR
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TARGET_SET --es mac AA:BB:CC:DD:EE:FF
+ *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_A7_TLV --ei on 1  # debug 打开 A7 OS TLV（默认短帧）
  * 以上全部可追加 --es mac AA:BB:CC:DD:EE:FF --es uuid <SPP UUID> 覆盖自动选择。
  */
 final class HvsDebugReceiver {
@@ -41,6 +42,7 @@ final class HvsDebugReceiver {
     private static final String HVS_DEBUG_CANDIDATE = ACTION_PREFIX + "HVS_DEBUG_CANDIDATE";
     private static final String HVS_TARGET_CLEAR = ACTION_PREFIX + "HVS_TARGET_CLEAR";
     private static final String HVS_TARGET_SET = ACTION_PREFIX + "HVS_TARGET_SET";
+    private static final String HVS_A7_TLV = ACTION_PREFIX + "HVS_A7_TLV";
 
     private HvsDebugReceiver() {
     }
@@ -61,6 +63,7 @@ final class HvsDebugReceiver {
         filter.addAction(HVS_DEBUG_CANDIDATE);
         filter.addAction(HVS_TARGET_CLEAR);
         filter.addAction(HVS_TARGET_SET);
+        filter.addAction(HVS_A7_TLV);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
@@ -90,6 +93,8 @@ final class HvsDebugReceiver {
                     mbb.setExplicitTracking(true, mac, uuid);
                 } else if (HVS_TRACKING_OFF.equals(action)) {
                     mbb.setExplicitTracking(false, null, null);
+                } else if (HVS_A7_TLV.equals(action)) {
+                    mbb.setA7IncludeOsTlv(intent.getIntExtra("on", 0) != 0);
                 } else if (HVS_MBB_STATUS.equals(action)) {
                     L2hcFeature.log("stage=mbb_status " + mbb.statusLine());
                     L2hcFeature.log("stage=config " + HvsController.debugConfigLine());

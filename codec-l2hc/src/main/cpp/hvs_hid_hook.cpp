@@ -296,14 +296,11 @@ void hook_bta_hh_co_data(uint8_t handle, uint8_t* data, uint16_t len) {
             float q[4];
             if (parse_hid_imu(data, len, &order, q)) {
                 if (order == -1) {
-                    // 对齐官方 SpatialAudioApi.N0：order==-1 表示 IMU 异常/未就绪，
-                    // 官方此时停止空间音频并重发 2B58 stop；这里先记录一次便于诊断。
+                    // HVS-A3：order==-1 表示 IMU 异常/未就绪；与官方一致不写 identity
+                    // （避免“恢复瞬间”出现假朝向），只记录并停止喂入本帧，后续有效帧恢复（极昼D）。
                     if (!g_order_bad.exchange(true)) {
                         port::info("hvs_hid_order_abnormal", order,
                                    static_cast<int>(seen));
-                        // IMU 异常时不能继续沿用上一帧姿态；回退到 identity，
-                        // 与 SPP / 智慧音频代理路径丢弃异常并停止 Follow 对齐（极昼D）。
-                        hvs::set_quaternion(1.0f, 0.0f, 0.0f, 0.0f);
                     }
                 } else {
                     if (g_order_bad.exchange(false)) {

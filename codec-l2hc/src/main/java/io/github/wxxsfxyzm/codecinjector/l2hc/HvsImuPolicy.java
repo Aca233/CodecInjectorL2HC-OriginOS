@@ -39,6 +39,9 @@ final class HvsImuPolicy {
     private boolean retryUnbounded;
     private long followSentAt;
     private long actionGeneration;
+    // HVS-A4：2B25 佩戴状态；未知时保持现行为（不拦截 Follow）。
+    private boolean wearKnown;
+    private boolean bothWorn;
 
     /** @return true 表示流状态实际发生变化。 */
     synchronized boolean setStreamActive(boolean active, long now) {
@@ -85,6 +88,23 @@ final class HvsImuPolicy {
 
     synchronized int imuMode() {
         return imuMode;
+    }
+
+    synchronized void onWear(boolean left, boolean right) {
+        wearKnown = true;
+        bothWorn = left && right;
+    }
+
+    synchronized boolean isWearKnown() {
+        return wearKnown;
+    }
+
+    synchronized boolean isBothWorn() {
+        return bothWorn;
+    }
+
+    synchronized boolean canStartFollow() {
+        return !wearKnown || bothWorn;
     }
 
     synchronized boolean isFollowPending() {

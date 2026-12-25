@@ -23,6 +23,13 @@ final class HvsImuController {
         return policy;
     }
 
+    /** HVS-A4：佩戴状态未知时放行；明确非双耳时阻止启动/恢复 Follow（极昼D）。 */
+    boolean canFollowNow(String reason) {
+        if (policy.canStartFollow()) return true;
+        owner.log("event=imu_on_deferred reason=wear_not_both source=" + reason);
+        return false;
+    }
+
     boolean writeImuReport(boolean on, String reason, boolean newSequence) {
         return writeImuReport(owner.activeSession, on, reason, newSequence);
     }
@@ -163,6 +170,7 @@ final class HvsImuController {
                 owner.log("event=hvs_recenter_skip reason=" + reason + " pending=1");
                 return;
             }
+            if (!canFollowNow(reason)) return;
             HvsMbbSession s = owner.activeSession;
             if (!owner.isOwnedBySmartAudio() && (s == null || !s.isOpen())) {
                 owner.log("event=hvs_recenter_skip reason=" + reason + " no_session");
@@ -207,6 +215,7 @@ final class HvsImuController {
         if (!owner.isOwnedBySmartAudio() || !owner.sppRouter.isSppReady()) return;
         if (!owner.hvsEnabled || owner.hvsMode != 1 || !policy.isStreamActive()) return;
         if (policy.imuMode() == 1 || !policy.isFollowPending()) return;
+        if (!canFollowNow("proxy_retry_" + reason)) return;
         HvsImuPolicy.TimeoutAction action = policy.nextFollowRetry(true);
         if (action == HvsImuPolicy.TimeoutAction.EXHAUSTED) {
             owner.log("event=imu_follow_retry_exhausted reason=proxy_" + reason
