@@ -46,17 +46,17 @@ final class HvsSmartAudioSppProxy {
 
     static void installSppProxyHooks(XposedInterface xposed, DexKitBridge bridge, ClassLoader loader) {
         // SPPDevice.r0(int)：Data connection State => ready/broken(SPP)
-        Method state = HuaweiSmartAudioBridge.single(bridge, MethodMatcher.create()
+        Method state = HvsSmartAudioReflect.single(bridge, MethodMatcher.create()
                 .usingStrings("Data connection State => ready (SPP)")
                 .returnType("void")
                 .paramTypes("int"), loader, "spp_state_r0");
         // SPPDevice.p0(byte[])：SPP 收到的原始字节统一入口
-        Method onData = HuaweiSmartAudioBridge.single(bridge, MethodMatcher.create()
+        Method onData = HvsSmartAudioReflect.single(bridge, MethodMatcher.create()
                 .usingStrings("dealWithData null == mChannel")
                 .returnType("void")
                 .paramTypes("byte[]"), loader, "spp_on_data_p0");
         // SPPDevice.k()：开启连接（日志里仅剩 UUID 未配置分支）
-        Method connect = HuaweiSmartAudioBridge.single(bridge, MethodMatcher.create()
+        Method connect = HvsSmartAudioReflect.single(bridge, MethodMatcher.create()
                 .usingStrings("Please config UUID before connection")
                 .returnType("boolean")
                 .paramTypes(), loader, "spp_connect_k");
@@ -65,7 +65,7 @@ final class HvsSmartAudioSppProxy {
                 : (connect != null ? connect.getDeclaringClass() : null);
         if (sppClass != null) {
             // b0(byte[])->boolean 最终调用 SppManager.A(byte[]) 写 OutputStream。
-            Method send = HuaweiSmartAudioBridge.findMethodByParams(sppClass, boolean.class, byte[].class);
+            Method send = HvsSmartAudioReflect.findMethodByParams(sppClass, boolean.class, byte[].class);
             if (send != null) {
                 send.setAccessible(true);
                 sppSendMethod = send;
@@ -88,9 +88,9 @@ final class HvsSmartAudioSppProxy {
                         return chain.proceed();
                     });
         }
-        HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=installed state=" + HuaweiSmartAudioBridge.describe(state)
-                + " data=" + HuaweiSmartAudioBridge.describe(onData) + " connect=" + HuaweiSmartAudioBridge.describe(connect)
-                + " send=" + HuaweiSmartAudioBridge.describe(sppSendMethod));
+        HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=installed state=" + HvsSmartAudioReflect.describe(state)
+                + " data=" + HvsSmartAudioReflect.describe(onData) + " connect=" + HvsSmartAudioReflect.describe(connect)
+                + " send=" + HvsSmartAudioReflect.describe(sppSendMethod));
     }
 
     static void onSppStateChanged(Object manager, int state) {
