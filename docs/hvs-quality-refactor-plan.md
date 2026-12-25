@@ -1,7 +1,7 @@
 # HVS 代码质量收尾方案（space 分支，极昼D）
 
 日期：2026-12-24
-状态：**HVS-Q1 主要架构已实现（状态收口到蓝牙进程 + SmartAudio 纯代理），待真机/SSC 回归验收；Q2~Q5 未实施**
+状态：**HVS-Q1 主架构与 HvsSppRouter/单测已完成（2026-12-25），剩余 SSC 回归验收；Q2~Q5 未实施**
 目标：收掉 2026-12-24 复核发现的三个结构性问题，不改变 HVS 听感、头追、低延迟、SSC/AAC-ELD 隔离的现有行为。
 前置基线：当前工作区；`:codec-l2hc:testDebugUnitTest` 通过。
 
@@ -12,7 +12,7 @@
 - 蓝牙进程 `L2hcMbbSpatial` 持有唯一 `HvsImuPolicy`，直连与代理共用同一套帧解析/Follow/recenter/重试逻辑；代理模式 recenter 延后到 Follow 写入回执成功之后；`2B A7` 查询回复也统一由蓝牙进程发出。
 - `HvsController` 接收器改为转发代理帧/回执并传递 `spp_epoch`。
 - 已通过 `:codec-l2hc:testDebugUnitTest :app:assembleDebug`；未做真机与 SSC 回归（无设备）。
-- 与方案的差异：代理路由暂内联在 `L2hcMbbSpatial`，未单独拆 `HvsSppRouter`；`HvsImuController` 拆分与 `HuaweiSmartAudioBridge` 文件拆分归入 HVS-Q2。
+- 2026-12-25：已拆出 `HvsSppRouter`（owner 心跳超时、SPP ready、epoch/txId/回执、握手代次），`L2hcMbbSpatial` 的代理状态全部迁移；`HvsSppRouterTest` 4 个用例通过。`HvsImuController` 拆分与 `HuaweiSmartAudioBridge` 文件拆分留待 HVS-Q2。
 ## 1. 问题与边界
 
 ### 1.1 双进程状态所有权不唯一

@@ -109,18 +109,12 @@ public final class L2hcMbbSpatial {
     // 16.0.11.331 的 2B A7 版本 TLV 控制；默认按 16 格式，广播可切回 15 短帧。
     // 华为智慧音频进程存活/持有 SPP 数据通道时，MBB 主动让出独占的 RFCOMM 通道，
     // 由 SmartAudio 桥接通过该通道代理 IMU 指令与四元数回传（极昼D）。
-    private volatile long smartAudioOwnerUntil;
-    private volatile boolean smartAudioSppReady;
-    private volatile long smartAudioProxyEpoch = -1L;
-    private volatile long proxyHandshakeGen;
-    private volatile long proxyTxSeq;
+    // owner/epoch/txId/回执统一收敛到 HvsSppRouter（HVS-Q1，极昼D）。
+    private final HvsSppRouter sppRouter = new HvsSppRouter(SystemClock::elapsedRealtime);
     private long imuReportCount;
-    private volatile long lastProxyTxId;
     private long pendingRecenterTxId = -1L;
     private String pendingRecenterPath;
     private long pendingRecenterSinceStop = -1L;
-    private long lastCompletedProxyTxId = -1L;
-    private boolean lastCompletedProxyTxOk;
     private long lastBulkRxLogAt;
     private static final boolean includeOsVersionTlv = true;
 
@@ -344,25 +338,19 @@ public final class L2hcMbbSpatial {
         if (isOwnedBySmartAudio()) {
             // 代理路径是异步广播写 SPP：等 SmartAudio 回执确认 Follow 真正写入后再 recenter，
             // 避免 recenter 抢在 Follow 之前（极昼D）。
-            long txId = lastProxyTxId;
-            boolean alreadyDone;
-            boolean alreadyOk = false;
-            synchronized (this) {
-                alreadyDone = lastCompletedProxyTxId == txId;
-                if (alreadyDone) {
-                    alreadyOk = lastCompletedProxyTxOk;
-                } else {
+            long txId = sppRouter.lastTxId();
+            HvsSppRouter.TxStatus status = sppRouter.txStatus(txId);
+            if (status == HvsSppRouter.TxStatus.PENDING) {
+                synchronized (this) {
                     pendingRecenterTxId = txId;
                     pendingRecenterPath = path;
                     pendingRecenterSinceStop = sinceStopMs;
                 }
-            }
-            if (!alreadyDone) {
                 log("event=hvs_recenter_deferred tx=" + txId + " path=" + path
                         + " since_stop_ms=" + sinceStopMs);
                 return;
             }
-            if (!alreadyOk) {
+            if (status != HvsSppRouter.TxStatus.DONE_OK) {
                 log("event=hvs_recenter_skipped reason=follow_tx_failed tx=" + txId
                         + " path=" + path);
                 return;
@@ -378,17 +366,21 @@ public final class L2hcMbbSpatial {
     }
 
     private boolean sendProxyFrame(byte[] frame, String reason) {
-        if (!isOwnedBySmartAudio() || !smartAudioSppReady) {
+        if (!sppRouter.isProxyReady()) {
             log("event=proxy_tx_pending reason=" + reason
                     + " owner=" + (isOwnedBySmartAudio() ? 1 : 0)
-                    + " spp_ready=" + (smartAudioSppReady ? 1 : 0));
+                    + " spp_ready=" + (sppRouter.isSppReady() ? 1 : 0));
             return false;
         }
         Context ctx = context;
         if (ctx == null) return false;
-        long epoch = smartAudioProxyEpoch;
-        long txId = ++proxyTxSeq;
-        lastProxyTxId = txId;
+        HvsSppRouter.ProxyTx tx = sppRouter.beginTx();
+        if (tx == null) {
+            log("event=proxy_tx_pending reason=" + reason + " race=1");
+            return false;
+        }
+        long epoch = tx.epoch;
+        long txId = tx.txId;
         try {
             BroadcastOptions options = BroadcastOptions.makeBasic();
             options.setShareIdentityEnabled(true);
@@ -463,7 +455,7 @@ public final class L2hcMbbSpatial {
         log("event=indhvs_off_queued reason=" + reason
                 + " owner=" + (isOwnedBySmartAudio() ? 1 : 0));
         if (isOwnedBySmartAudio()) {
-            if (smartAudioSppReady) {
+            if (sppRouter.isSppReady()) {
                 submitStreamTask(() -> sendPendingIndependentOffProxy(reason));
             }
             return;
@@ -475,7 +467,7 @@ public final class L2hcMbbSpatial {
     }
 
     private void sendPendingIndependentOffProxy(String reason) {
-        if (!pendingIndependentOff || !isOwnedBySmartAudio() || !smartAudioSppReady) return;
+        if (!pendingIndependentOff || !sppRouter.isProxyReady()) return;
         pendingIndependentOff = false;
         byte[] off = L2hcMbbProtocol.independentSetMode(0);
         boolean ok = sendProxyFrame(off, "indhvs_off:" + reason);
@@ -531,7 +523,7 @@ public final class L2hcMbbSpatial {
                 + " mac=" + currentMac
                 + " connected=" + (activeSession != null && activeSession.isOpen() ? 1 : 0)
                 + " owner=" + (isOwnedBySmartAudio() ? 1 : 0)
-                + " owner_spp=" + (smartAudioSppReady ? 1 : 0)
+                + " owner_spp=" + (sppRouter.isSppReady() ? 1 : 0)
                 + " stream=" + (hvsImu.isStreamActive() ? 1 : 0)
                 + " imu_mode=" + hvsImu.imuMode()
                 + " a7_tlv=" + (includeOsVersionTlv ? 1 : 0);
@@ -539,7 +531,7 @@ public final class L2hcMbbSpatial {
 
     /** SmartAudio 进程是否仍在运行并负责 SPP 数据通道（心跳超时前为 true）。 */
     public boolean isOwnedBySmartAudio() {
-        return SystemClock.elapsedRealtime() < smartAudioOwnerUntil;
+        return sppRouter.isOwned();
     }
 
     /**
@@ -547,40 +539,32 @@ public final class L2hcMbbSpatial {
      * HVS-Q1：让权后仍由本实例持有唯一状态机，指令经代理广播下发（极昼D）。
      */
     public void onSmartAudioHeartbeat(boolean sppReady, long proxyEpoch) {
-        long now = SystemClock.elapsedRealtime();
-        boolean wasOwned = isOwnedBySmartAudio();
-        boolean wasReady = smartAudioSppReady;
-        long oldEpoch = smartAudioProxyEpoch;
-        smartAudioOwnerUntil = now + 6000L;
-        boolean newSession = sppReady && (!wasReady || proxyEpoch != oldEpoch);
-        smartAudioSppReady = sppReady;
-        smartAudioProxyEpoch = proxyEpoch;
-        if (!wasOwned) {
-            log("event=smart_audio_owner active=1 spp_ready=" + (sppReady ? 1 : 0)
-                    + " epoch=" + proxyEpoch);
+        HvsSppRouter.OwnerUpdate update = sppRouter.onHeartbeat(sppReady, proxyEpoch);
+        if (!update.wasOwned) {
+            log("event=smart_audio_owner active=1 spp_ready=" + (update.ready ? 1 : 0)
+                    + " epoch=" + update.epoch);
             Session s = activeSession;
             hvsImu.resetFollow();
             if (s != null) {
                 log("event=yield_close_session");
                 s.close();
             }
-        } else if (sppReady != wasReady || proxyEpoch != oldEpoch) {
-            log("event=smart_audio_owner spp_ready=" + (sppReady ? 1 : 0)
-                    + " epoch=" + proxyEpoch);
+        } else if (update.ready != update.wasReady || update.epochChanged) {
+            log("event=smart_audio_owner spp_ready=" + (update.ready ? 1 : 0)
+                    + " epoch=" + update.epoch);
         }
-        if (!sppReady) {
-            if (wasReady) {
-                proxyHandshakeGen++;
+        if (!update.ready) {
+            if (update.wasReady) {
                 hvsImu.resetFollow();
             }
             return;
         }
-        if (!wasOwned || newSession) {
+        if (!update.wasOwned || update.newSession) {
             // 新 SPP 会话/新 owner：耳机侧 IMU 状态未知，统一重走 A7 + Follow 判断。
             hvsImu.resetFollow();
-            final long epoch = proxyEpoch;
+            final long epoch = update.epoch;
             submitStreamTask(() -> {
-                if (smartAudioProxyEpoch != epoch) return;
+                if (sppRouter.epoch() != epoch) return;
                 syncProxyState("owner_ready");
             });
         }
@@ -589,26 +573,24 @@ public final class L2hcMbbSpatial {
     /** SmartAudio 代理回传的完整 MBB 帧（仅在 SmartAudio 持有 SPP 时有效）。 */
     public void onProxyFrame(long proxyEpoch, byte[] frame) {
         if (frame == null || frame.length == 0) return;
-        if (!isOwnedBySmartAudio() || !smartAudioSppReady
-                || proxyEpoch != smartAudioProxyEpoch) {
+        if (!sppRouter.acceptRx(proxyEpoch)) {
             log("event=proxy_rx_drop epoch=" + proxyEpoch
-                    + " want=" + smartAudioProxyEpoch
+                    + " want=" + sppRouter.epoch()
                     + " owner=" + (isOwnedBySmartAudio() ? 1 : 0)
-                    + " spp_ready=" + (smartAudioSppReady ? 1 : 0));
+                    + " spp_ready=" + (sppRouter.isSppReady() ? 1 : 0));
             return;
         }
         submitStreamTask(() -> handleMbbFrame(frame, null));
     }
 
     public void onProxyTxResult(long proxyEpoch, long txId, boolean ok) {
-        if (proxyEpoch != smartAudioProxyEpoch) return;
+        HvsSppRouter.TxResult result = sppRouter.onTxResult(proxyEpoch, txId, ok);
+        if (!result.accepted) return;
         log("event=proxy_tx_result tx=" + txId + " ok=" + (ok ? 1 : 0)
                 + " epoch=" + proxyEpoch);
         String path = null;
         long sinceStop = -1L;
         synchronized (this) {
-            lastCompletedProxyTxId = txId;
-            lastCompletedProxyTxOk = ok;
             if (txId == pendingRecenterTxId) {
                 path = pendingRecenterPath;
                 sinceStop = pendingRecenterSinceStop;
@@ -656,7 +638,7 @@ public final class L2hcMbbSpatial {
             Thread existing = trackThread;
             if (trackingRequested && mac.equals(currentMac) && existing != null && existing.isAlive()) {
                 if (isOwnedBySmartAudio()) {
-                    if (smartAudioSppReady) {
+                    if (sppRouter.isSppReady()) {
                         submitStreamTask(() -> syncProxyState("state_sync"));
                     }
                     return;
@@ -725,9 +707,9 @@ public final class L2hcMbbSpatial {
             activeSession = null;
             state = currentSpatialState();
         }
-        if (sendOff && isOwnedBySmartAudio() && smartAudioSppReady) {
+        if (sendOff && isOwnedBySmartAudio() && sppRouter.isSppReady()) {
             submitStreamTask(() -> {
-                if (!isOwnedBySmartAudio() || !smartAudioSppReady) return;
+                if (!isOwnedBySmartAudio() || !sppRouter.isSppReady()) return;
                 sendProxyFrame(L2hcMbbProtocol.imuReport(false), "tracking_stop");
                 int[] v = resolvedOsVersion();
                 sendProxyFrame(L2hcMbbProtocol.spatialStatusSync(state,
@@ -763,9 +745,9 @@ public final class L2hcMbbSpatial {
      * mode=0/2 需要时发 2B58 Stop + A7。所有决策使用本实例唯一 hvsImu（极昼D）。
      */
     private void syncProxyState(String reason) {
-        if (!isOwnedBySmartAudio() || !smartAudioSppReady) return;
-        final long epoch = smartAudioProxyEpoch;
-        final long handshake = ++proxyHandshakeGen;
+        if (!sppRouter.isProxyReady()) return;
+        final long epoch = sppRouter.epoch();
+        final long handshake = sppRouter.bumpHandshake();
         sendPendingIndependentOffProxy(reason);
         int state = currentSpatialState();
         int[] ver = resolvedOsVersion();
@@ -799,9 +781,7 @@ public final class L2hcMbbSpatial {
         final String syncReason = reason;
         Handler h = mainHandler;
         Runnable delayed = () -> submitStreamTask(() -> {
-            if (!isOwnedBySmartAudio() || !smartAudioSppReady
-                    || smartAudioProxyEpoch != epoch
-                    || proxyHandshakeGen != handshake) {
+            if (!sppRouter.isHandshakeCurrent(epoch, handshake)) {
                 log("event=proxy_follow_stale reason=" + syncReason);
                 return;
             }
@@ -837,8 +817,8 @@ public final class L2hcMbbSpatial {
             if (owned != ownerAnnounced) {
                 ownerAnnounced = owned;
                 log("event=smart_audio_owner observe active=" + (owned ? 1 : 0)
-                        + " spp_ready=" + (smartAudioSppReady ? 1 : 0));
-                if (owned && smartAudioSppReady) {
+                        + " spp_ready=" + (sppRouter.isSppReady() ? 1 : 0));
+                if (owned && sppRouter.isSppReady()) {
                     submitStreamTask(() -> syncProxyState("tracking_owned"));
                 }
             }
@@ -1073,7 +1053,7 @@ public final class L2hcMbbSpatial {
 
     private void onProxyFollowRetryTimeout(long actionGen, String reason) {
         if (actionGen != hvsImu.actionGeneration()) return;
-        if (!isOwnedBySmartAudio() || !smartAudioSppReady) return;
+        if (!isOwnedBySmartAudio() || !sppRouter.isSppReady()) return;
         if (!hvsEnabled || hvsMode != 1 || !hvsImu.isStreamActive()) return;
         if (hvsImu.imuMode() == 1 || !hvsImu.isFollowPending()) return;
         HvsImuPolicy.TimeoutAction action = hvsImu.nextFollowRetry(true);
