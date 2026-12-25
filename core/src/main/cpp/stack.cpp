@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -30,7 +31,8 @@ using IsSupported = bool (*)(void*, int32_t);
 using CodecInfo = bool (*)(int32_t, void*, uint8_t*, void*);
 // A2dpCodecConfigExt::setCodecConfig(const uint8_t* peer, bool is_cap, uint8_t* result)
 using SetCodecConfig = bool (*)(void*, const uint8_t*, bool, uint8_t*);
-constexpr char kImage[] = "/apex/com.android.bt/lib64/libbluetooth_jni.so";
+char g_image[512] = {};
+constexpr char kImageSuffix[] = "libbluetooth_jni.so";
 Hook hook;
 Unhook unhook;
 void* init_backup;
@@ -292,7 +294,11 @@ struct Image {
     uintptr_t base;
 };
 int find_image(dl_phdr_info* entry, size_t, void* context) {
-    if (!entry->dlpi_name || strcmp(entry->dlpi_name, kImage) != 0) return 0;
+    if (!entry->dlpi_name) return 0;
+    const size_t n = strlen(entry->dlpi_name);
+    const size_t suffix = sizeof(kImageSuffix) - 1;
+    if (n < suffix || strcmp(entry->dlpi_name + n - suffix, kImageSuffix) != 0) return 0;
+    snprintf(g_image, sizeof(g_image), "%s", entry->dlpi_name);
     auto* image = static_cast<Image*>(context);
     image->found = true;
     image->base = entry->dlpi_addr;
@@ -338,7 +344,7 @@ void install_session_restart(uintptr_t base) {
         void* st = nullptr;
         void* e = nullptr;
         SymbolQuery qs[] = {{trio.setup, &s}, {trio.start, &st}, {trio.end, &e}};
-        if (resolve_symbols(kImage, base, qs, 3) == 3) {
+        if (resolve_symbols(g_image, base, qs, 3) == 3) {
             setup_target = s;
             start_target = st;
             end_target = e;
@@ -457,7 +463,7 @@ void install_set_config(uintptr_t base) {
         "_ZN18A2dpCodecConfigExt14setCodecConfigEPKhbPh";
     void* target = nullptr;
     SymbolQuery query[] = {{kSymbol, &target}};
-    resolve_symbols(kImage, base, query, 1);
+    resolve_symbols(g_image, base, query, 1);
     if (!target) {
         info("set_config_symbol_missing", 0, 0);
         return;
@@ -490,7 +496,7 @@ void install_codec_info(uintptr_t base) {
     for (const Layer& layer : layers) {
         void* target = nullptr;
         SymbolQuery query[] = {{layer.symbol, &target}};
-        if (resolve_symbols(kImage, base, query, 1) != 1 || !target) continue;
+        if (resolve_symbols(g_image, base, query, 1) != 1 || !target) continue;
         if (hook(target, reinterpret_cast<void*>(layer.replacement), layer.backup) == 0 &&
             *layer.backup) {
             ++installed;
@@ -510,7 +516,7 @@ void install_generic_encoder(uintptr_t base) {
     SymbolQuery query[] = {
         {"_Z24A2DP_GetEncoderInterfacePKh", &target},
     };
-    if (resolve_symbols(kImage, base, query, 1) != 1) {
+    if (resolve_symbols(g_image, base, query, 1) != 1) {
         info("generic_encoder_unavailable", 0, 0);
         return;
     }
@@ -533,7 +539,7 @@ void install_start_req(uintptr_t base) {
         {"_Z13AVDT_StartReqPhh", &target},
         {"_Z15avdt_scb_by_hdlh", &scb},
     };
-    if (resolve_symbols(kImage, base, queries, 2) != 2) {
+    if (resolve_symbols(g_image, base, queries, 2) != 2) {
         info("start_req_unavailable", 0, 0);
         return;
     }
@@ -576,7 +582,7 @@ void install_write_req(uintptr_t base) {
     SymbolQuery queries[] = {
         {"_Z16AVDT_WriteReqOpthP6BT_HDRjhh", &target},
     };
-    if (resolve_symbols(kImage, base, queries, 1) != 1) {
+    if (resolve_symbols(g_image, base, queries, 1) != 1) {
         info("write_req_unavailable", 0, 0);
         return;
     }
@@ -612,7 +618,7 @@ void install() {
     if (attempted) return;
     Image image{};
     dl_iterate_phdr(find_image, &image);
-    if (!image.found) return;
+    if (!image.found || !g_image[0]) return;
     attempted = true;
     void* init_target = nullptr;
     void* supports_target = nullptr;
@@ -649,11 +655,11 @@ void install() {
         {"_Z10osi_mallocm", &allocate_target},
     };
     constexpr size_t kQueries = sizeof(queries) / sizeof(queries[0]);
-    size_t resolved = resolve_symbols(kImage, image.base, queries, kQueries);
+    size_t resolved = resolve_symbols(g_image, image.base, queries, kQueries);
     for (size_t i = 0; i < kQueries; ++i)
         if (!*queries[i].address) info("symbol_missing", static_cast<int>(i), 0);
     if (resolved != kQueries) return;
-    if (bind_codecs({reinterpret_cast<Allocate>(allocate_target), kImage, image.base}) == 0) {
+    if (bind_codecs({reinterpret_cast<Allocate>(allocate_target), g_image, image.base}) == 0) {
         info("no_codecs", 0, 0);
         return;
     }

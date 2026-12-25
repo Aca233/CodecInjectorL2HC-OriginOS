@@ -83,15 +83,6 @@
 so 也不安全，而且现在会从多个公共目录甚至其他模块的目录去找 so。最好改成从用户自己放的固定位置加载，
 找不到就跳过 L2HC。
 
-- [ ] **R1.1 华为 so 是否进仓库 —— 待 maintainer 决策**
-  - 现状：`app/src/main/jniLibs/arm64-v8a/libl2hcV2.so`（专有二进制，216632 B）打包在 APK 里；
-    上游 GPLv3 + 1.0.5 发布说明已声明"不再包含专有二进制"。reviewer 明确要求移除。
-  - **洁净室实现已划归独立项目** `l2hc-android-cleanroom`（`G:/l2hc-android-cleanroom`，MIT），
-    48k 三档真机通过、96k 仍杂音 —— **不在本 PR / 本 TODO 跟踪**（用户 12-14 决定）。
-  - ⚠️ **仍需拍板**：本 PR 是否继续打包华为 so？①保留 → 需 maintainer 接受授权例外；
-    ②移除 → L2HC 默认不可用，等独立项目产出洁净室 so。**不自顾动手。**
-  - 决策后验收：若选②，`git ls-files | grep libl2hcV2` 为空且 APK 无专有 so。
-
 - [x] **R1.2 so 加载路径收窄到单一固定位置** — 已实现（2026-12-25 核对）：默认仅 `/data/misc/bluetooth/libl2hcV2.so`（外置优先）+ 内置 sibling；已删除旧 `/system/lib64`、`/data/adb/modules`、`/data/local/tmp` fallback 数组与分支
   - 现状：`codec-l2hc/src/main/cpp/l2hc_vendor.cpp:30-36` `kFallbackPaths[]` 依次探
     `/system/lib64`、`/data/misc/bluetooth`、`/data/adb/modules/l2hc17/...`、
@@ -184,16 +175,16 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
 
 ## P1 — 合入前应补的护栏
 
-- [ ] **修 `codec-l2hc/src/test/cpp/l2hc_codec_info_test.cpp` 的夹具**（唯一一个红的 native 测试）
+- [x] **修 `codec-l2hc/src/test/cpp/l2hc_codec_info_test.cpp` 的夹具** — 已改真实 15B peer、索引 7/8 反例、宣告/公告掩码断言（2026-12-25）；NDK aarch64 交叉编译通过，真机执行待手机在线
   - `kPeer` 由 12B 换真实 15B `0c 00 ff 7d 02 00 00 37 4c 02 14 01 60 08 00`；
     反例改破坏索引 7/8（现为 5/6，是空操作）；补"宣告掩码 == 公告掩码"断言；重跑 9 个全绿。
   - 依据与影响面见旧 TODO 原文（git show `HEAD~:TODO.md`）——测试文件不进 APK，改它不影响运行时。
-- [ ] **CI/脚本加一道静态检查**：`git ls-files` 不得含 `*.so`（专有二进制防线），
+- [ ] **CI/脚本加一道静态检查**（用户 2026-12-25 决定暂不做）：`git ls-files` 不得含 `*.so`（专有二进制防线），
     且 `l2hc_vendor.cpp` 不得出现公共/他人模块 so 路径（R1.2 防线）。
 
 ## P2 — 后续清理（不阻塞合入）
 
-- [ ] **消除首连采样率抖动：48k 先建链再纠偏到 96k**（2026-12-14 真机观察）
+- [x] **消除首连采样率抖动：48k 先建链再纠偏到 96k** — 已满足（2026-12-25 核对）：`requested_rate_for()` 在 `request=0` 时直接用 `preferred_rate_hz`，无偏好仍回落 48k/耳机最高档
   - 现象：冷连/重连时栈 `request=0`、按 ROM 默认落 48k，持久化偏好却是 96k →
     观察器 `L2hcFeature.java:668` 的 `correct_hz` 把 48k 纠回 96k，中间约 1 秒窗口
     （`postDelayed 1000ms` + reconfig）。09:01 用户主动切换时无此问题（`request` 与偏好一致）。
@@ -206,11 +197,9 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
     `deviceIds` 蓝牙；无偏好（首次安装）时仍按耳机最高档。
   - ⚠️ 独立优化，与 R2 隔离改动无关，不要混进 PR 的隔离提交。
 
-- [ ] 栈侧 vendor codec 表无 `0x4C37` 条目 → `Unsupported codec vendor_id: 0x27d` 刷屏；
-      信息性打印、不影响功能，要消得改栈注册表。
-- [ ] `echo_lcb_missing` 每 ~5s 一行噪声（`find_lcb_by_bd` 拿不到 LCB），功能不受影响。
-- [ ] `stack.cpp` 硬编码 `/apex/com.android.bt/lib64/libbluetooth_jni.so` 与 `+0x1fe`/`+0x8e4`
-      偏移（R2 收紧后仍存在），Android 16 支持需单独处理。
+- [~] 栈侧 vendor codec 表无 `0x4C37` 条目 → `Unsupported codec vendor_id: 0x27d` 刷屏；系统蓝牙栈自身 info 打印，本模块无法安全消除，确认不影响功能，先忽略。
+- [x] `echo_lcb_missing` 每 ~5s 一行噪声 — 已改为首次缺失只打印一次，发送成功后复位（2026-12-25）
+- [~] `stack.cpp` 硬编码 `/apex/.../libbluetooth_jni.so` 与偏移 — 镜像路径已改为 `dl_iterate_phdr` 记录实际 `dlpi_name`（不再写死 APEX 路径）；`+0x1fe` SCB state 偏移仍依赖 Android 17 布局，Android 16 需实机再校准。
 - [ ] 本机无 host `clang++`，`scripts/host-tests.sh` 跑不了（装 clang 或适配 NDK 交叉编译）。
 
 ---

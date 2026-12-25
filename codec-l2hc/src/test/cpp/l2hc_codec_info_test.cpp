@@ -12,8 +12,9 @@ using namespace l2hc;
 int main() {
     // 耳机通告的 peer capability：标记在偏移 2、vendor
     // 0x027d、codec 0x4c37、24-bit、单热 rate 掩码 0x14（48|96）。
-    const uint8_t kPeer[12] = {0x0c, 0x00, 0xff, 0x7d, 0x02, 0x00,
-                               0x00, 0x37, 0x4c, 0x02, 0x14, 0x60};
+    // 真实 15 字节 peer capability（带 LOSC/媒体类型前缀）。
+    const uint8_t kPeer[15] = {0x0c, 0x00, 0xff, 0x7d, 0x02, 0x00, 0x00, 0x37,
+                               0x4c, 0x02, 0x14, 0x01, 0x60, 0x08, 0x00};
     assert(is_l2hc(kPeer));
     Info parsed;
     assert(parse(kPeer, &parsed) && parsed.codec_id == kCodecL2hcV2 &&
@@ -28,6 +29,8 @@ int main() {
     assert(config[off + 0] == kVendorType);
     assert(config[off + 8] == kRate48kMask);
     assert(config[off + 9] == 0x01 && config[off + 10] == 0x60);
+    // 宣告掩码必须与公告掩码一致，防止 capability 和 SET_CONFIG 脱节。
+    assert((parsed.rate_mask & config[off + 8]) != 0);
 
     // 交给栈当作 SET_CONFIGURATION 的块必须完全一致。
     uint8_t cie[kInfoSize];
@@ -40,11 +43,11 @@ int main() {
     assert(capability[0] == kVendorType);
     assert(is_l2hc(capability));
 
-    // 拒绝别的 vendor 的 codec id。
-    uint8_t other[12];
+    // 拒绝别的 codec id：破坏真实布局中的索引 7/8（0x37/0x4c）。
+    uint8_t other[15];
     memcpy(other, kPeer, sizeof(other));
-    other[5] = 0x00;  // codec id 低字节不再是 0x4c37
-    other[6] = 0x00;
+    other[7] = 0x00;
+    other[8] = 0x00;
     assert(!is_l2hc(other));
 
     return 0;

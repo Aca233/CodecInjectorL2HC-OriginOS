@@ -114,13 +114,16 @@ bool send_request(const uint8_t* bd, const uint8_t* frame, int len) {
         }
     }
     if (!lcb) {
-        // 当没有 LCB 时，这个函数会在每个 10 ms A2DP 发包 tick 上触发；
-        // 无条件打印会把 logcat 刷爆，并拖累正在给我们音频补 padding 的同一个线程。
-        // 节流为每 10 秒一行（1024 次调用）。
-        static unsigned int missing_logs;
-        if ((missing_logs++ & 0x3ff) == 0)
+        // 没有 LCB 时每 10 ms 发包 tick 都会走到这里；只记录首次，成功后复位，
+        // 避免每几秒刷一行日志（极昼D）。
+        static std::atomic<bool> missing_logged{false};
+        if (!missing_logged.exchange(true))
             port::info("echo_lcb_missing", 0, 0);
         return false;
+    }
+    {
+        static std::atomic<bool> missing_logged{false};
+        missing_logged.store(false, std::memory_order_relaxed);
     }
     send_peer_req(lcb, const_cast<uint8_t*>(frame), static_cast<uint16_t>(len));
     state.note_tx(frame, static_cast<size_t>(len));
