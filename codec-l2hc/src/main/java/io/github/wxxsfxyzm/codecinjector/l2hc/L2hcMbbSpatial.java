@@ -654,7 +654,9 @@ public final class L2hcMbbSpatial {
                 }
                 return;
             }
-            stopTrackingInternal(true);
+            // mode=2 时 trackLoop 已退出，进入 mode=1 不应再补发一次 2B58 Stop；
+            // 否则停止 ACK 会延迟到达，被误当成 Follow ACK 并跳过真正的 Follow/recenter（极昼D）。
+            stopTrackingInternal(trackingRequested || trackThread != null);
             final long gen = ++trackingGeneration;
             currentMac = mac;
             trackingRequested = true;
@@ -707,7 +709,12 @@ public final class L2hcMbbSpatial {
         } else {
             log("event=tracking_stop no_session");
         }
-        hvsImu.resetFollow();
+        if (sendOff) {
+            // 保留 stopPending，让随后到达的 2B58 result=0 被识别为 Stop ACK，而不是 Follow 确认。
+            hvsImu.onImuOff(true);
+        } else {
+            hvsImu.resetFollow();
+        }
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
         }

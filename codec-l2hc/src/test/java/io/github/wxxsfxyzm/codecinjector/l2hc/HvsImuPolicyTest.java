@@ -34,6 +34,19 @@ public class HvsImuPolicyTest {
         assertFalse(p.confirmFollow());
     }
 
+    @Test public void unsolicitedAckCannotConfirmFollow() {
+        HvsImuPolicy p = new HvsImuPolicy();
+        assertEquals(HvsImuPolicy.AckOutcome.IGNORED, p.onFollowAck(0));
+        assertEquals(0, p.imuMode());
+        assertFalse(p.isFollowPending());
+        // 发过 Stop 后延迟到达的 ACK 也只消费 stopPending，不能把 imuMode 置 1。
+        p.onImuOff(true);
+        assertEquals(HvsImuPolicy.AckOutcome.STOP_ACK, p.onFollowAck(0));
+        assertEquals(0, p.imuMode());
+        assertEquals(HvsImuPolicy.AckOutcome.IGNORED, p.onFollowAck(0));
+        assertEquals(0, p.imuMode());
+    }
+
     @Test public void resultTwoKeepsRetryingUnbounded() {
         HvsImuPolicy p = new HvsImuPolicy();
         p.onFollowSent(100L, true);

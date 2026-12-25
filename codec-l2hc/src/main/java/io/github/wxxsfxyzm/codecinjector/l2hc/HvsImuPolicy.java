@@ -145,7 +145,9 @@ final class HvsImuPolicy {
                 actionGeneration++;
                 return AckOutcome.STOP_ACK;
             }
-            if (followPending || imuMode != 1) {
+            // 只有确实在等 Follow ACK 时才确认；否则无法区分“停止 ACK”或延迟重复 ACK，
+            // 会误把 imuMode 置 1 并让后续 Follow 被 already_on 跳过（极昼D）。
+            if (followPending) {
                 stopPending = false;
                 followPending = false;
                 imuMode = 1;
