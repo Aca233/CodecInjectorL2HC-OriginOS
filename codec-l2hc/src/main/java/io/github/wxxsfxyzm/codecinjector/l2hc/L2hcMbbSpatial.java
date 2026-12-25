@@ -462,6 +462,34 @@ public final class L2hcMbbSpatial {
         }
     }
 
+    /**
+     * 切换声场/追踪预设时强制重置原点：同一 hvsMode=1 下仅换 room 不会触发 Follow，
+     * 需要显式重发 2B58 Follow 并等回执后 recenter；暂停中则清 imuMode，下次播放再 Follow（极昼D）。
+     */
+    public void requestRecenter(String reason) {
+        if (!hvsEnabled || hvsMode != 1 || explicitTracking) return;
+        submitStreamTask(() -> {
+            if (!hvsEnabled || hvsMode != 1 || explicitTracking) return;
+            if (!hvsImu.isStreamActive()) {
+                hvsImu.resetFollow();
+                log("event=hvs_recenter_pending reason=" + reason + " stream=0");
+                return;
+            }
+            if (hvsImu.isFollowPending()) {
+                log("event=hvs_recenter_skip reason=" + reason + " pending=1");
+                return;
+            }
+            Session s = activeSession;
+            if (!isOwnedBySmartAudio() && (s == null || !s.isOpen())) {
+                log("event=hvs_recenter_skip reason=" + reason + " no_session");
+                return;
+            }
+            if (writeImuReport(isOwnedBySmartAudio() ? null : s, true, reason, true)) {
+                recenterAfterFollow(reason, -1L);
+            }
+        });
+    }
+
     /** 显式调试跟踪开关：HVS 未开启时也可单独让耳机开始/停止 IMU 上报。 */
     public void setExplicitTracking(boolean on, String mac, String uuid) {
         if (mac != null && !mac.trim().isEmpty()) requestedMac = mac.trim().toUpperCase();

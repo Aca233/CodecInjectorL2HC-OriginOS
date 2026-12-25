@@ -478,12 +478,17 @@ final class HvsController {
             L2hcFeature.log("stage=hvs_room event=invalid_room room=" + room);
             return;
         }
+        int previousRoom = hvsRoom;
         hvsRoom = room;
         L2hcNative.nativeSetHvsRoom(hvsRoom);
         refreshHvsFault("room");
         SharedPreferences current = L2hcFeature.prefs;
         if (current != null) current.edit().putInt(PREF_HVS_ROOM, hvsRoom).apply();
         L2hcFeature.log("stage=hvs_room event=applied room_index=" + hvsRoom);
+        if (hvsRoom != previousRoom && hvsEnabled && hvsMode == 1) {
+            // 同属头部追踪的 4 个预设只换 room、不换 hvsMode；换预设也要重发 Follow 重置原点。
+            L2hcMbbSpatial.get().requestRecenter("room_change");
+        }
     }
 
     /**
