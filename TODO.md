@@ -25,7 +25,7 @@
   - 蓝牙进程新增 `HvsSppRouter`（MBB 直连 / SmartAudio 代理），TX/RX 带 `epoch + txId`；owner 切换、重连、目标变化时 `epoch++` 并清旧 pending。
   - 验证：SmartAudio 持有 SPP、被杀/重开/让权、MBB 接管、双连 SSC+L2HC 下，一次 Follow 序列只有一个发送方；暂停 <1900ms 保持、>=1900ms 重置原点不回归；新增 router/epoch 单测。
 
-- [ ] **HVS-Q2 文件拆分（Phase 2，纯重构）** — 部分完成（2026-12-25）：`HuaweiSmartAudioBridge` 已缩至 249 行（≤300），拆出 `HvsSmartAudioUiHooks`、`HvsSmartAudioSppProxy`、`HvsSmartAudioNotifications`、`HvsSmartAudioReflect`；蓝牙侧拆出 `HvsPlaybackMonitor`、`HvsSppRouter`、`HvsMbbSession`（RFCOMM 会话/拆包）、`HvsMbbClient`（设备解析/连接建立）。剩余 `L2hcMbbSpatial`（约 1050 行）拆 `HvsImuController`。
+- [ ] **HVS-Q2 文件拆分（Phase 2，纯重构）** — 部分完成（2026-12-25）：`HuaweiSmartAudioBridge` 已缩至 249 行（≤300），拆出 `HvsSmartAudioUiHooks`、`HvsSmartAudioSppProxy`、`HvsSmartAudioNotifications`、`HvsSmartAudioReflect`；蓝牙侧拆出 `HvsPlaybackMonitor`、`HvsSppRouter`、`HvsMbbSession`、`HvsMbbClient`、`HvsImuController`（Follow/Stop/recenter/重试编排）；`L2hcMbbSpatial` 约 857 行，保留会话生命周期/trackLoop/协议处理，可继续收口为兼容门面。
   - 验证：HVS-Q1 验收项全部重跑；无 hook/反射签名行为变化；无新增编译/lint 警告。
 
 - [x] **HVS-Q3 native room 预缓存（Phase 3）** — 代码完成（2026-12-25）：`load_assets_dir_locked()` 一次性缓存 25 个 room，`ensure_room_locked()` 只做 memcpy；待真机切 room 0..24 回归。
