@@ -19,7 +19,7 @@ using port::info;
 // 只需 root 后 cp 覆盖 /data/misc/bluetooth/ 下的 so，触发一次重连即可生效。
 // 该目录是唯一经 LSP 探测模块在蓝牙进程内实测可 dlopen 的外部目录
 // （目录标签 bluetooth_data_file，蓝牙域可 search；so 文件标签无关）。
-// false = 回到纯内置（R1.2 行为），一键回退。
+// false = 只用内置（跳过外置），一键回退。
 constexpr bool kExternalSoFirst = true;
 // 与内置同名：push 外置 so 后 ABI 一致（同样的 5 个 AudioL2hcEnc* 符号）。
 const char* const kExternalPath = "/data/misc/bluetooth/libl2hcV2.so";
@@ -48,17 +48,6 @@ ParamFn set_param = nullptr;
 Apply apply = nullptr;
 VendorParams current{};
 
-// 本模块没有 root boot 脚本（与独立 port 不同）。把
-// so 打进 APK 的 jniLibs，从已加载模块自身的目录找它，
-// 再回退到华为系统路径 / 独立 port 用过的路径。
-const char* const kFallbackPaths[] = {
-    "/system/lib64/libl2hcV2.so",
-    "/data/misc/bluetooth/libl2hcV2.so",
-    "/data/adb/modules/l2hc17/system/lib64/libl2hcV2.so",
-    "/data/adb/modules/l2hc/system/lib64/libl2hcV2.so",
-    "/data/local/tmp/libl2hcV2.so",
-};
-
 // 对本 .so 里某个函数做 dladdr 能拿到加载器用的确切路径；
 // 把末尾的 "libcodecinjector.so" 换成 "libl2hcV2.so"。
 bool sibling_path(char* out, size_t capacity) {
@@ -75,11 +64,11 @@ bool sibling_path(char* out, size_t capacity) {
     return true;
 }
 
-// source: 0 = 内置（app 自身 native lib 目录），1 = 外置（/data/misc/bluetooth），
-//         2 = 旧 fallback（仅回退分支）。a 参数记 source，便于 logcat 区分来源。
-// 每次尝试都打一条带完整路径的日志，明确写出 builtin / external / fallback。
+// source: 0 = 内置（app 自身 native lib 目录），1 = 外置（/data/misc/bluetooth）。
+// a 参数记 source，便于 logcat 区分来源。
+// 每次尝试都打一条带完整路径的日志，明确写出 builtin / external。
 static const char* source_name(int source) {
-    return source == 1 ? "external" : (source == 0 ? "builtin" : "fallback");
+    return source == 1 ? "external" : "builtin";
 }
 void* try_open(const char* path, int source) {
     void* handle = dlopen(path, RTLD_NOW);
@@ -160,16 +149,11 @@ bool vendor_open() {
         lib = try_open(kExternalPath, 1);
     }
     // 2) 内置兜底：app 自身 native lib 目录（base.apk!/lib/arm64-v8a）。
+    // 不再探测 /system/lib64、他人模块目录或 /data/local/tmp。
     if (!lib) {
         char sibling[512];
         if (sibling_path(sibling, sizeof(sibling))) {
             lib = try_open(sibling, 0);
-        }
-    }
-    // 3) 仅开关关闭（回退基线）时才翻旧公共目录 / 他人模块目录；默认不进此分支。
-    if (!kExternalSoFirst) {
-        for (size_t i = 0; !lib && i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); ++i) {
-            lib = try_open(kFallbackPaths[i], 2);
         }
     }
     if (!lib) info("l2hc_vendor_unavailable", 0, 0);

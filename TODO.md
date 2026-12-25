@@ -92,7 +92,7 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
     ②移除 → L2HC 默认不可用，等独立项目产出洁净室 so。**不自顾动手。**
   - 决策后验收：若选②，`git ls-files | grep libl2hcV2` 为空且 APK 无专有 so。
 
-- [x] **R1.2 so 加载路径收窄到单一固定位置** — 已实现（2026-12-25 核对）：默认仅 `/data/misc/bluetooth/libl2hcV2.so`（外置优先）+ 内置 sibling；旧 fallback 数组仅在 `kExternalSoFirst=false` 回退分支不可达
+- [x] **R1.2 so 加载路径收窄到单一固定位置** — 已实现（2026-12-25 核对）：默认仅 `/data/misc/bluetooth/libl2hcV2.so`（外置优先）+ 内置 sibling；已删除旧 `/system/lib64`、`/data/adb/modules`、`/data/local/tmp` fallback 数组与分支
   - 现状：`codec-l2hc/src/main/cpp/l2hc_vendor.cpp:30-36` `kFallbackPaths[]` 依次探
     `/system/lib64`、`/data/misc/bluetooth`、`/data/adb/modules/l2hc17/...`、
     `/data/adb/modules/l2hc/...`、`/data/local/tmp/`；再加 `:40-52` `sibling_path()`
@@ -103,7 +103,7 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
   - 验收：`grep -E 'data/local/tmp|data/adb/modules|/system/lib64' l2hc_vendor.cpp` 无命中；
     `adb logcat -s CodecInjector | grep l2hc_vendor_dlopen` 只出现一条路径尝试。
 
-- [ ] **R1.3 找不到 so 时跳过 L2HC，且不影响其它 codec**
+- [x] **R1.3 找不到 so 时跳过 L2HC，且不影响其它 codec** — 已满足（2026-12-25 核对）：`stack.cpp::bind_codecs()` 会剔除 `bind()` 返回 false 的插件，`l2hc::bind_encoder()` 在 `vendor_open()` 失败时返回 false，故 L2HC 不进 `set_codecs` 注册集，supports/协商不会出现 L2HC；外置/内置均缺失时仅记录 `l2hc_vendor_unavailable`
   - 现状：`vendor_open()`（`l2hc_vendor.cpp:101-112`）失败只打 `l2hc_vendor_unavailable`；
     plugin 仍注册，`supports/index` 仍答 true → 选中后无声/扬声器。
   - 做法：so 缺失时让 L2HC plugin 不进入注册集（或 `supports()` 返回 false），
