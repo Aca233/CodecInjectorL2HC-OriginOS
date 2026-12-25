@@ -132,7 +132,7 @@ SmartAudio 只做**无状态拆帧**（复用 `L2hcMbbProtocol` 的纯帧边界�
 
 ### Phase 2：文件拆分（纯重构，不改行为）
 
-**状态（2026-12-25）**：SmartAudio 侧拆分完成：`HuaweiSmartAudioBridge` 249 行（≤300），拆出 `HvsSmartAudioUiHooks`、`HvsSmartAudioSppProxy`、`HvsSmartAudioNotifications`、`HvsSmartAudioReflect`。蓝牙侧已拆出 `HvsPlaybackMonitor`、`HvsSppRouter`；`L2hcMbbSpatial` 1436 行，剩余 `HvsMbbClient`/`HvsImuController` 拆分待继续。
+**状态（2026-12-25）**：SmartAudio 侧拆分完成：`HuaweiSmartAudioBridge` 249 行（≤300），拆出 `HvsSmartAudioUiHooks`、`HvsSmartAudioSppProxy`、`HvsSmartAudioNotifications`、`HvsSmartAudioReflect`。蓝牙侧已拆出 `HvsPlaybackMonitor`、`HvsSppRouter`、`HvsMbbSession`；`L2hcMbbSpatial` 1285 行，剩余 `HvsMbbClient`/`HvsImuController` 拆分待继续。
 
 范围：按 §2.4 拆 `HuaweiSmartAudioBridge` 和 `L2hcMbbSpatial`；删除不再使用的字段/方法；更新 `docs/hvs-refactor-plan.md` 状态。
 
