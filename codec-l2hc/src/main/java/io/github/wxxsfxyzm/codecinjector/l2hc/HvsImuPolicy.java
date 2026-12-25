@@ -95,6 +95,11 @@ final class HvsImuPolicy {
         bothWorn = left && right;
     }
 
+    synchronized void clearWear() {
+        wearKnown = false;
+        bothWorn = false;
+    }
+
     synchronized boolean isWearKnown() {
         return wearKnown;
     }

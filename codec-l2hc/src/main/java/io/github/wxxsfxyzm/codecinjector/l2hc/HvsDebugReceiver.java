@@ -26,6 +26,8 @@ import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TARGET_CLEAR
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_TARGET_SET --es mac AA:BB:CC:DD:EE:FF
  *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_A7_TLV --ei on 1  # debug 打开 A7 OS TLV（默认短帧）
+ *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_DEBUG_WEAR --ei left 1 --ei right 0  # left<0=清除未知
+ *   am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_DEBUG_IMU_ABNORMAL
  * 以上全部可追加 --es mac AA:BB:CC:DD:EE:FF --es uuid <SPP UUID> 覆盖自动选择。
  */
 final class HvsDebugReceiver {
@@ -43,6 +45,8 @@ final class HvsDebugReceiver {
     private static final String HVS_TARGET_CLEAR = ACTION_PREFIX + "HVS_TARGET_CLEAR";
     private static final String HVS_TARGET_SET = ACTION_PREFIX + "HVS_TARGET_SET";
     private static final String HVS_A7_TLV = ACTION_PREFIX + "HVS_A7_TLV";
+    private static final String HVS_DEBUG_WEAR = ACTION_PREFIX + "HVS_DEBUG_WEAR";
+    private static final String HVS_DEBUG_IMU_ABNORMAL = ACTION_PREFIX + "HVS_DEBUG_IMU_ABNORMAL";
 
     private HvsDebugReceiver() {
     }
@@ -64,6 +68,8 @@ final class HvsDebugReceiver {
         filter.addAction(HVS_TARGET_CLEAR);
         filter.addAction(HVS_TARGET_SET);
         filter.addAction(HVS_A7_TLV);
+        filter.addAction(HVS_DEBUG_WEAR);
+        filter.addAction(HVS_DEBUG_IMU_ABNORMAL);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
@@ -93,6 +99,11 @@ final class HvsDebugReceiver {
                     mbb.setExplicitTracking(true, mac, uuid);
                 } else if (HVS_TRACKING_OFF.equals(action)) {
                     mbb.setExplicitTracking(false, null, null);
+                } else if (HVS_DEBUG_WEAR.equals(action)) {
+                    mbb.debugInjectWear(intent.getIntExtra("left", 1),
+                            intent.getIntExtra("right", 1));
+                } else if (HVS_DEBUG_IMU_ABNORMAL.equals(action)) {
+                    mbb.debugInjectImuAbnormal();
                 } else if (HVS_A7_TLV.equals(action)) {
                     mbb.setA7IncludeOsTlv(intent.getIntExtra("on", 0) != 0);
                 } else if (HVS_MBB_STATUS.equals(action)) {

@@ -133,4 +133,25 @@ public class HvsImuPolicyTest {
         assertFalse(p.isFollowPending());
         assertEquals(0, p.imuMode());
     }
+
+    @Test public void wearGateUnknownAllowsAndNonBothBlocks() {
+        HvsImuPolicy p = new HvsImuPolicy();
+        assertTrue(p.canStartFollow()); // 未知佩戴不拦截
+        p.onWear(true, false);
+        assertTrue(p.isWearKnown());
+        assertFalse(p.isBothWorn());
+        assertFalse(p.canStartFollow());
+        p.onFollowSent(100L, true);
+        p.onImuOff(false);
+        assertEquals(0, p.imuMode());
+        assertFalse(p.isFollowPending());
+        p.onWear(true, true);
+        assertTrue(p.isBothWorn());
+        assertTrue(p.canStartFollow());
+        p.onWear(false, false);
+        assertFalse(p.canStartFollow());
+        p.clearWear();
+        assertFalse(p.isWearKnown());
+        assertTrue(p.canStartFollow());
+    }
 }

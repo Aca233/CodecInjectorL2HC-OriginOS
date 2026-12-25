@@ -848,6 +848,24 @@ public final class L2hcMbbSpatial {
 
     /** HVS-A1/A4：统一解析 2B25 佩戴状态；非双耳仅本地清 imuMode（不发 2B58 00），
      * 恢复双耳且流仍活跃时立即 Follow，去掉旧 800ms 强制同步（极昼D）。 */
+    /** debug：经同一佩戴处理路径注入 2B25 状态；left<0 表示清除为“未知”。 */
+    void debugInjectWear(int left, int right) {
+        if (left < 0) {
+            imu.policy().clearWear();
+            log("event=wear_state cleared unknown=1");
+            return;
+        }
+        handleWearFrame(new L2hcMbbProtocol.WearState(left != 0, right != 0), activeSession);
+    }
+
+    /** debug：经同一异常路径注入 order==-1 帧，用于验证不关 SPP 且可恢复。 */
+    void debugInjectImuAbnormal() {
+        byte[] fake = new byte[]{0x5A, 0x00, 0x18, 0x00, 0x2B, 0x59, 0x01, 0x04,
+                (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x02, 0x10,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        handleImuAbnormal(fake, activeSession);
+    }
+
     private void handleWearFrame(L2hcMbbProtocol.WearState state, HvsMbbSession s) {
         if (state == null) return;
         imu.policy().onWear(state.leftWorn, state.rightWorn);
