@@ -49,11 +49,9 @@ SmartAudio 进程不加载 `libcodecinjector.so`（native 只在蓝牙进程加�
 
 ### 质量偏好映射
 
-- `quality_preferred=true`（声音质量优先）→ 按 `nativeDisplayEntries()` 找 `role=3`（偏重音频质量）的显示表索引；退化顺序 `3 -> 2 -> 1 -> 0`。
-- `quality_preferred=false`（连接质量优先）→ 找 `role=1`（偏重连接质量）；退化选最低非超频档，最后 `0` 自适应。
-- 结果调用现有 `setQualityMode(ctx, index, prefs)`，写入 native 并持久化 `quality_mode` / `smart_quality_preferred`，并照原逻辑向 `com.android.settings` 发 `ACTION_STATE`。
+- `quality_preferred=true`（声音质量优先）/`false`（连接质量优先）只记录并持久化 `smart_quality_preferred`，由 SmartAudio 原厂 MBB 路径下发给耳机；模块**不再改写** L2HC 的 `quality_mode` 码率档位、不强制切 AAC、不触发断连重连（极昼D）。
+- 开启 HVS 时若偏好原本为连接质量优先，会持久化切到声音质量优先并弹出 Toast；用户已选的 L2HC 固定档/自适应档保持不变。
 - 开发者选项/设置改档位时会由 role 反推并同步 `smart_quality_preferred`（role 1→false，role 3/4→true），下次打开 SmartAudio 或收到状态广播时更新开关。
-
 ### 高清空间音频映射
 
 高清空间音频在 SmartAudio 里有两层“模式”，模块都已接入并复用现有 HVS 1.5 / MBB 逻辑：

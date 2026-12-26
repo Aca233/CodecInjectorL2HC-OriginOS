@@ -90,22 +90,9 @@ final class HvsSmartAudioQualityHooks {
                         dualConnectCardRef = new WeakReference<>(card);
                         boolean arg = (Boolean) chain.getArg(0);
                         if (arg) return chain.proceed();
-                        java.util.Map<Field, Boolean> before = new java.util.HashMap<>();
-                        for (Field f : card.getClass().getDeclaredFields()) {
-                            if (f.getType() != boolean.class) continue;
-                            f.setAccessible(true);
-                            before.put(f, (Boolean) f.get(card));
-                        }
-                        Object result = chain.proceed();
-                        for (java.util.Map.Entry<Field, Boolean> e : before.entrySet()) {
-                            Field f = e.getKey();
-                            if (Boolean.TRUE.equals(e.getValue()) != Boolean.TRUE.equals(f.get(card))) {
-                                f.setAccessible(true);
-                                f.set(card, true);
-                                break;
-                            }
-                        }
-                        return result;
+                        // 直接以 true 调用原 setter，避免跨版本猜“哪个 boolean 字段变了”；
+                        // 原厂 setter 只负责写入互斥标志，这样字段名混淆也不影响（极昼D）。
+                        return chain.proceedWith(card, new Object[]{Boolean.TRUE});
                     });
             log("stage=smart_audio_quality event=dual_mutex_hook");
         } catch (Throwable error) {
@@ -223,10 +210,6 @@ final class HvsSmartAudioQualityHooks {
         // 4) 点击写入：SmartHdRepository.Oj(String, boolean, boolean) 完全放行原厂逻辑。
         //    isShowDialog=true 时原厂走 s5.b.y0 -> SmartHdView.U6 原厂互斥确认框，
         //    确认后由 wk.e.vm 关双连接再下发 QUALITY_FIRST；不再自写互斥/弹窗。
-        Method smartHdRh = single(bridge, MethodMatcher.create()
-                .usingStrings("click SmartHdView setCodec isOpen %s isShowDialog %s ")
-                .returnType("void")
-                .paramTypes("java.lang.String", "boolean", "boolean"), loader, "smart_hd_set");
 
         // 4.1) 原厂 SmartHd 服务层 g(String, e) 是所有质量偏好写入的汇合点：
         //     用户点选、弹窗确认关闭双连接、自动切换确认关闭声音质量优先都会经过这里。
@@ -276,11 +259,7 @@ final class HvsSmartAudioQualityHooks {
         //      确认后由 f0 下发 CONNECT_FIRST 再开启双连接；不再自写弹窗。
         // 5) 兼容旧的“智能高清”开关（quality_switch）：只有设备配置本身打开 isSupportSmart 时才出现，
         //    不再强行置 true，避免把“智能高清”误当成“声音质量优先”。
-        Method report = single(bridge, MethodMatcher.create()
-                .declaredClass(soundPrefClass)
-                .usingStrings("smartHdView report isSupport:")
-                .returnType("void")
-                .paramTypes("boolean"), loader, "sound_pref_report");
+
         Method h3 = single(bridge, MethodMatcher.create()
                 .declaredClass(soundPrefClass)
                 .returnType("void")
@@ -323,7 +302,6 @@ final class HvsSmartAudioQualityHooks {
         log("stage=smart_audio_quality event=installed smart_hd_in_quality=" + describe(smartHdInQuality)
                 + " hide_other_phone=" + describe(hideOnOtherPhone)
                 + " smart_hd_j5=" + describe(smartHdJ5)
-                + " smart_hd_rh=" + describe(smartHdRh)
                 + " h3=" + describe(h3) + " query=" + describe(qg) + " set=" + describe(oa));
     }
 
@@ -572,11 +550,6 @@ final class HvsSmartAudioQualityHooks {
         }
     }
 
-    /**
-     * 把当前质量偏好写回原厂 HdThirdPartyService 的 HdStatusBean 缓存（调用原厂 np.g$a.c，
-     * 与原厂 MBB 回包走同一路径），保证 HVS 自动切声音质量优先后，
-     * DualConnectSwitchCard.V() 能读到 QUALITY_FIRST 并进入原厂互斥确认框（极昼D）。
-     */
     /** 原厂 Y0 关闭双连接后刷新已存在的 DualConnectSwitchCard 开关显示（极昼D）。 */
     static void refreshDualConnectCard(boolean checked) {
         Object card = dualConnectCardRef != null ? dualConnectCardRef.get() : null;
@@ -591,7 +564,11 @@ final class HvsSmartAudioQualityHooks {
             log("stage=smart_audio_quality event=dual_card_refresh_failed error=" + error);
         }
     }
-    static void publishSmartHdCache(String mac, boolean preferred) {
+    /**
+     * 把当前质量偏好写回原厂 HdThirdPartyService 的 HdStatusBean 缓存（调用原厂 np.g$a.c，
+     * 与原厂 MBB 回包走同一路径），保证 HVS 自动切声音质量优先后，
+     * DualConnectSwitchCard.V() 能读到 QUALITY_FIRST 并进入原厂互斥确认框（极昼D）。
+     */    static void publishSmartHdCache(String mac, boolean preferred) {
         if (mac == null || hdServiceEnumClass == null) return;
         try {
             Object service = hdServiceInstance;
@@ -695,21 +672,5 @@ final class HvsSmartAudioQualityHooks {
         return value instanceof Enum && ((Enum<?>) value).name().contains("QUALITY");
     }
 
-    private static boolean hasSmartHdService(Object repo) {
-        if (repo == null) return false;
-        for (Class<?> c = repo.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-            for (Field field : c.getDeclaredFields()) {
-                if (Modifier.isStatic(field.getModifiers())) continue;
-                String typeName = field.getType().getName();
-                if (!typeName.equals("xf.a") && !typeName.endsWith(".xf.a")) continue;
-                try {
-                    field.setAccessible(true);
-                    if (field.get(repo) != null) return true;
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        return false;
-    }
 
 }

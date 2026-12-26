@@ -7,6 +7,9 @@ import android.os.SystemClock;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 
 import static io.github.wxxsfxyzm.codecinjector.l2hc.HvsSmartAudioReflect.findMethodDeep;
@@ -86,7 +89,7 @@ final class HvsSmartAudioEarbudQuality {
         }
     }
 
-    private static volatile long lastEnsureDualAt;
+    private static final Map<String, Long> lastEnsureDualAt = new ConcurrentHashMap<>();
 
     /**
      * HVS 开启会自动切到声音质量优先；若此时原厂“音频连接自动切换/多设备连接”仍为开，
@@ -97,12 +100,24 @@ final class HvsSmartAudioEarbudQuality {
         if (addr == null) addr = HuaweiSmartAudioBridge.currentSmartAudioMac();
         if (addr == null) return;
         long now = SystemClock.elapsedRealtime();
-        if (now - lastEnsureDualAt < 1500L) return;
-        lastEnsureDualAt = now;
+        Long prev = lastEnsureDualAt.put(addr, now);
+        if (prev != null && now - prev < 1500L) return;
         final String target = addr;
         HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_start"
                 + " reason=" + reason + " addr=" + target);
+        final AtomicBoolean settled = new AtomicBoolean(false);
+        final Handler handler = new Handler(Looper.getMainLooper());
+        final Runnable timeout = () -> {
+            if (!settled.compareAndSet(false, true)) return;
+            HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_timeout"
+                    + " reason=" + reason + " addr=" + target);
+            // 查询无回调时按失败处理，与原厂互斥要求保持一致，避免多设备连接一直保持开启。
+            disableDualConnect(target, reason + "_timeout");
+        };
+        handler.postDelayed(timeout, 2000L);
         queryDoubleConnect(target, status -> {
+            if (!settled.compareAndSet(false, true)) return;
+            handler.removeCallbacks(timeout);
             HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_status"
                     + " status=" + status + " reason=" + reason + " addr=" + target);
             if (status == 1 || status < 0) {

@@ -129,9 +129,8 @@ final class HvsController {
     private static void applyRestoredHvsState(BluetoothHost host) {
         if (hvsEnabled) {
             // 兼容旧版本保存状态：已开启 HVS 但偏好仍为连接质量优先时静默纠正为声音质量优先，
-            // 保留用户原来的固定码率档，不改成自适应；显示表未就绪时挂起补升（极昼D）。
+            // 不改用户已选的 L2HC 码率档位/自适应档（极昼D）。
             L2hcFeature.enableSmartQualityPreferenceFromHvs(host.context);
-            L2hcFeature.schedulePendingHvsQualityUpgrade(host);
         }
         L2hcNative.nativeSetHvsEnabled(hvsEnabled);
         L2hcNative.nativeSetHvsMode(hvsMode);
@@ -502,10 +501,9 @@ final class HvsController {
         if (enable) {
             if (L2hcFeature.enableSmartQualityPreferenceFromHvs(ctx)) {
                 // 不再对齐原厂的“仅激活期锁定”：开启 HVS 时直接把保存偏好改为声音质量优先，
-                // 保留用户已选的固定码率档（如 640）；显示表未就绪时挂起，等 L2HC 初始化补升（极昼D）。
+                // 不改用户已选的 L2HC 码率档位（固定档/自适应档均保持）（极昼D）。
                 pendingHvsQualityToast = true;
             }
-            L2hcFeature.schedulePendingHvsQualityUpgrade(host);
         }
         if (enable) {
             // 仅当当前设备是 HVS 候选设备（华为产品名命中或当前是 L2HC）时才更新目标，

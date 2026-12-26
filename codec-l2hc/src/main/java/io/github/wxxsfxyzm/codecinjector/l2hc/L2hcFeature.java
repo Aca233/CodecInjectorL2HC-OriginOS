@@ -45,19 +45,13 @@ public final class L2hcFeature implements CodecFeature {
     static volatile int qualityMode;
     // 华为智慧音频“音质偏好”开关：true=声音质量优先，false=连接质量优先。
     static volatile boolean smartQualityPreferred = true;
-    // HVS 开启时若显示档位表还没建立（例如冷启动先连 AAC），先挂起音质档升级，
-    // 等 L2HC 初始化出显示表后再补升，避免保留旧的 144/自适应档（极昼D）。
-    private static volatile boolean hvsQualityUpgradePending;
-    private static volatile boolean hvsQualityRetryScheduled;
-    private static final long[] HVS_QUALITY_UPGRADE_RETRY_MS =
-            {800L, 1500L, 3000L, 6000L, 12000L, 20000L, 30000L, 60000L};
 
     /**
-     * 用户设置与 HVS 锁定的有效偏好：HVS 激活期间原厂固定声音质量优先，
-     * 但不覆盖用户保存的 smartQualityPreferred（极昼D）。
+     * 当前生效的声音质量偏好：以持久化的 smartQualityPreferred 为准，
+     * 不再因为 HVS 开启临时锁定；关闭 HVS 后也不回滚用户后续的手动选择（极昼D）。
      */
     static boolean effectiveSmartQualityPreferred() {
-        return smartQualityPreferred || HvsController.isEnabled();
+        return smartQualityPreferred;
     }
     // 蓝牙进程内共享的 Prefs：码率与采样率偏好都从它恢复，也由它写回。
     static volatile SharedPreferences prefs;
@@ -366,124 +360,18 @@ public final class L2hcFeature implements CodecFeature {
     }
 
     /**
-     * HVS 自动偏好修正需要的最低 L2HC 档位：优先 role=3（音质档），退化顺序 2、1、0。
-     * 声音质量优先/连接质量优先本身不再改动用户的 L2HC 码率档位（极昼D）。
-     */
-    private static int smartQualityMode() {
-        int[] pairs = L2hcNative.nativeDisplayEntries();
-        if (pairs == null || pairs.length < 2) return 0;
-        int n = pairs.length / 2;
-        int[] order = {3, 2, 1, 0};
-        for (int role : order) {
-            for (int i = 0; i < n; i++) {
-                if (pairs[i * 2] == role) return i;
-            }
-        }
-        return 0;
-    }
-
-    /**
-     * HVS 开启触发的自动偏好修正：只持久化“声音质量优先”偏好，不改 qualityMode/固定码率档。
-     * 避免在 L2HC 还没起流、显示档位表为空时把用户手动选的固定 640 覆盖成自适应 0（极昼D）。
+     * HVS 开启触发的自动偏好修正：只把“声音质量优先”偏好切为 true 并持久化，
+     * 不修改用户选定的 L2HC 码率档位/自适应档（极昼D）。
      * @return true 表示偏好实际从 false 改到了 true
      */
     static boolean enableSmartQualityPreferenceFromHvs(Context ctx) {
         boolean changed = !smartQualityPreferred;
         smartQualityPreferred = true;
-        int oldMode = qualityMode;
-        boolean upgraded = false;
-        int[] pairs = L2hcNative.nativeDisplayEntries();
-        int n = pairs != null ? pairs.length / 2 : 0;
-        if (pairs != null && n > 0 && qualityMode >= 0 && qualityMode < n) {
-            int role = pairs[qualityMode * 2];
-            // 自适应/连接/兼顾档不满足 HVS 音质要求：升级到最高声明音质档；
-            // 用户手动选择的超频固定档（role=4，如 640）和已是音质档的保持不动（极昼D）。
-            if (role != 3 && role != 4) {
-                int mode = smartQualityMode();
-                if (mode != qualityMode) {
-                    setQualityMode(ctx, mode, prefs);
-                    smartQualityPreferred = true;
-                    upgraded = true;
-                }
-            }
-            hvsQualityUpgradePending = false;
-        } else if (n == 0 || qualityMode < 0 || qualityMode >= n) {
-            // 冷启动先连 AAC 时显示表可能还是空的：等 L2HC 初始化后再按 role 补升。
-            hvsQualityUpgradePending = true;
-        }
         if (prefs != null) prefs.edit().putBoolean(PREF_SMART_QUALITY_PREF, true).apply();
         log("stage=smart_audio_quality event=auto_by_hvs changed_pref=" + (changed ? 1 : 0)
-                + " mode=" + qualityMode + " old_mode=" + oldMode
-                + " upgraded=" + (upgraded ? 1 : 0) + " entries=" + n
-                + " pending=" + (hvsQualityUpgradePending ? 1 : 0));
+                + " mode=" + qualityMode + " untouched=1 entries=" + displayEntryCount());
         return changed;
     }
-
-    /** 显示表就绪后补做 HVS 音质档升级；返回 true 表示本轮已处理完（含无需升级）。 */
-    private static boolean applyPendingHvsQualityUpgrade(Context ctx) {
-        if (!hvsQualityUpgradePending) return true;
-        if (!HvsController.isEnabled()) {
-            hvsQualityUpgradePending = false;
-            return true;
-        }
-        int[] pairs = L2hcNative.nativeDisplayEntries();
-        int n = pairs != null ? pairs.length / 2 : 0;
-        if (n <= 0) return false;
-        int role = (qualityMode >= 0 && qualityMode < n) ? pairs[qualityMode * 2] : -1;
-        boolean needsUpgrade = (role == -1 || (role != 3 && role != 4));
-        if (needsUpgrade) {
-            int mode = smartQualityMode();
-            if (mode != qualityMode || role == -1) {
-                hvsQualityUpgradePending = false;
-                setQualityMode(ctx, mode, prefs);
-                smartQualityPreferred = true;
-                if (prefs != null) prefs.edit().putBoolean(PREF_SMART_QUALITY_PREF, true).apply();
-                log("stage=smart_audio_quality event=hvs_pending_upgrade mode=" + qualityMode
-                        + " old_role=" + role + " entries=" + n);
-            }
-        } else {
-            log("stage=smart_audio_quality event=hvs_pending_ok mode=" + qualityMode
-                    + " role=" + role + " entries=" + n);
-        }
-        hvsQualityUpgradePending = false;
-        return true;
-    }
-
-    static void schedulePendingHvsQualityUpgrade(BluetoothHost host) {
-        if (!hvsQualityUpgradePending || host == null || host.handler == null) return;
-        if (hvsQualityRetryScheduled) return;
-        hvsQualityRetryScheduled = true;
-        attemptPendingHvsQualityUpgrade(host, 0);
-    }
-
-    private static void attemptPendingHvsQualityUpgrade(BluetoothHost host, int step) {
-        if (!hvsQualityUpgradePending) {
-            hvsQualityRetryScheduled = false;
-            return;
-        }
-        if (!HvsController.isEnabled()) {
-            hvsQualityUpgradePending = false;
-            hvsQualityRetryScheduled = false;
-            return;
-        }
-        if (applyPendingHvsQualityUpgrade(host.context)) {
-            hvsQualityRetryScheduled = false;
-            return;
-        }
-        if (step >= HVS_QUALITY_UPGRADE_RETRY_MS.length) {
-            hvsQualityRetryScheduled = false;
-            log("stage=smart_audio_quality event=hvs_pending_upgrade_timeout");
-            return;
-        }
-        host.handler.postDelayed(
-                () -> attemptPendingHvsQualityUpgrade(host, step + 1),
-                HVS_QUALITY_UPGRADE_RETRY_MS[step]);
-    }
-
-    static void cancelPendingHvsQualityUpgrade() {
-        hvsQualityUpgradePending = false;
-    }
-
     /**
      * 只记录智慧音频的声音质量优先/连接质量优先偏好；耳机侧设置由 SmartAudio 原厂
      * MBB 命令下发，模块这里不再改写 L2HC 码率档位、不强制切 AAC、不触发重连（极昼D）。
@@ -727,7 +615,6 @@ public final class L2hcFeature implements CodecFeature {
             HvsController.onL2hcCurrent(host, device);
             // 协商完成后把真实阶梯同步给 Settings，让开发者选项显示真实 kbps。
             broadcastState(host.context);
-            if (hvsQualityUpgradePending) schedulePendingHvsQualityUpgrade(host);
             if (rateTask[0] != null) host.handler.removeCallbacks(rateTask[0]);
             host.handler.postDelayed(rateTask[0], 1000);
         });
@@ -747,8 +634,6 @@ public final class L2hcFeature implements CodecFeature {
                     broadcastState(ctx);
                     return;
                 }
-                // 用户显式在开发者选项改档时，以用户选择为准，取消挂起的 HVS 自动补升。
-                cancelPendingHvsQualityUpgrade();
                 int mode = intent.getIntExtra(L2hcSettingsQualityBridge.EXTRA_MODE, 0);
                 setQualityMode(ctx, mode, prefs);
             }

@@ -213,11 +213,12 @@ const EncoderInterface* route_encoder(const uint8_t* codec) {
 // 对其它所有 codec 调用原 dispatcher。
 const EncoderInterface* route_generic_encoder(const uint8_t* codec) {
     const CodecPlugin* plugin = codec_for_info(codec);
-    // 仅对声明需要 START 句柄修复的 codec（当前只有 L2HC）置位。
-    // 隔离关闭时恢复旧行为：任意注册 codec 都置 true。
-    const bool needs_fix = plugin && (plugin->needs_start_handle_fix || !kIsolateL2hcHooks);
-    __atomic_store_n(&l2hc_encoder_active, needs_fix, __ATOMIC_RELAXED);
-    if (plugin) {
+    // 只有声明需要特殊通用编码器路由的 codec（当前只有 L2HC）才走插件 encoder；
+    // SSC/AAC-ELD 必须继续走原栈 A2DP_GetEncoderInterface，避免改变上游行为。
+    // 隔离关闭时恢复旧行为：任意注册 codec 都直接走插件并置位。
+    const bool use_plugin = plugin && (plugin->needs_start_handle_fix || !kIsolateL2hcHooks);
+    __atomic_store_n(&l2hc_encoder_active, use_plugin, __ATOMIC_RELAXED);
+    if (use_plugin) {
         const EncoderInterface* result = plugin->encoder();
         if (logs_left(&vendor_logs)) info("generic_encoder", result != nullptr, plugin->index);
         return result;
@@ -234,13 +235,12 @@ using ScbByHdl = void* (*)(uint16_t);
 unsigned int route_start_req(uint8_t* handles, uint8_t count) {
     auto original = reinterpret_cast<StartReq>(start_req_backup);
     unsigned int result = original(handles, count);
-    if (result == 0 || !scb_by_hdl_backup ||
-        !__atomic_load_n(&l2hc_encoder_active, __ATOMIC_RELAXED)) {
+    if (result == 0 || !scb_by_hdl_backup || !handles || count == 0 ||
+        handles[0] != 0 || !__atomic_load_n(&l2hc_encoder_active, __ATOMIC_RELAXED)) {
         return result;
     }
     if (logs_left(&start_fix_logs)) {
-        info("start_req_fail", static_cast<int>(result),
-             handles && count ? static_cast<int>(handles[0]) : -1);
+        info("start_req_fail", static_cast<int>(result), static_cast<int>(handles[0]));
     }
     // SCB state 偏移仅在 Android 17 (API 37) 上验证过；其它版本 fail-closed，
     // 不做固定偏移读写，避免跨版本误读并误重试别的 codec。
@@ -248,30 +248,40 @@ unsigned int route_start_req(uint8_t* handles, uint8_t count) {
         if (logs_left(&start_fix_logs)) info("start_retry_skip_layout", 0, 0);
         return result;
     }
+    // 只在唯一活跃 SCB 时重试；多设备/多 SCB 同时活跃时放弃（fail-closed），
+    // 避免把 L2HC 的 START/WRITE 句柄错写到其它设备的 SCB（极昼D）。
     auto scb = reinterpret_cast<ScbByHdl>(scb_by_hdl_backup);
+    unsigned int active_handle = 0;
     for (unsigned int h = 1; h <= 96; ++h) {
         void* p = scb(static_cast<uint16_t>(h));
         if (!p) continue;
         uint8_t state = *reinterpret_cast<const uint8_t*>(
             static_cast<const uint8_t*>(p) + 0x1fe);
         if (state == 0) continue;
-        uint8_t retry = static_cast<uint8_t>(h);
-        unsigned int again = original(&retry, 1);
-        if (logs_left(&start_fix_logs)) info("start_retry", static_cast<int>(h), static_cast<int>(again));
-        if (again == 0) {
-            // bta_av_do_start() 把 &p_scb->field_8e4 当作「handles」传给
-            // AVDT_StartReq()，而 bta_av_data_path() 对每次 AVDT_WriteReqOpt()
-            // 都读同一个字段（ldrb w0,[x27,#0x8e4]）。新注册路径把它留在 0，
-            // 所以 START 必须重试，之后每次 WRITE 都用 handle=0 -> BAD_STATE(3)，
-            // 把 TX 队列填满。把可用的句柄写回去能同时修复这两处。
-            //
-            if (handles && count) {
-                handles[0] = retry;
-                if (logs_left(&start_fix_logs))
-                    info("handle_writeback", static_cast<int>(retry), static_cast<int>(count));
-            }
-            return again;
+        if (active_handle != 0) {
+            if (logs_left(&start_fix_logs))
+                info("start_retry_ambiguous", static_cast<int>(active_handle),
+                     static_cast<int>(h));
+            return result;
         }
+        active_handle = h;
+    }
+    if (active_handle == 0) return result;
+    uint8_t retry = static_cast<uint8_t>(active_handle);
+    unsigned int again = original(&retry, 1);
+    if (logs_left(&start_fix_logs))
+        info("start_retry", static_cast<int>(active_handle), static_cast<int>(again));
+    if (again == 0) {
+        // bta_av_do_start() 把 &p_scb->field_8e4 当作「handles」传给
+        // AVDT_StartReq()，而 bta_av_data_path() 对每次 AVDT_WriteReqOpt()
+        // 都读同一个字段（ldrb w0,[x27,#0x8e4]）。新注册路径把它留在 0，
+        // 所以 START 必须重试，之后每次 WRITE 都用 handle=0 -> BAD_STATE(3)，
+        // 把 TX 队列填满。把可用的句柄写回去能同时修复这两处。
+        //
+        handles[0] = retry;
+        if (logs_left(&start_fix_logs))
+            info("handle_writeback", static_cast<int>(retry), static_cast<int>(count));
+        return again;
     }
     return result;
 }

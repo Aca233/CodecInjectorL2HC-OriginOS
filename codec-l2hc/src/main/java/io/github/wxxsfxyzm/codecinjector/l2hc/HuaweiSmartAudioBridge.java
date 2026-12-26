@@ -166,7 +166,6 @@ public final class HuaweiSmartAudioBridge {
 
     private static void initContext(Context context, Handler handler) {
         if (receiverRegistered) return;
-        receiverRegistered = true;
         appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         SharedPreferences p = prefs(appContext);
         qualityPreferred = p.getBoolean(KEY_QUALITY_PREF, true);
@@ -202,8 +201,11 @@ public final class HuaweiSmartAudioBridge {
                 boolean faultChanged = fault != hvsFault;
                 if (faultChanged) hvsFault = fault;
                 boolean hvsOn = intent.getBooleanExtra(EXTRA_HVS_ENABLED, hvsEnabled);
-                String targetExtra = normalizeMac(intent.getStringExtra(EXTRA_HVS_TARGET_ADDR));
-                String target = targetExtra != null ? targetExtra : hvsTargetAddr;
+                // 明确携带但值为空表示蓝牙侧已清空目标；不能回退到旧目标，否则旧设备会一直残留（极昼D）。
+                boolean hasTargetExtra = intent.hasExtra(EXTRA_HVS_TARGET_ADDR);
+                String targetExtra = hasTargetExtra
+                        ? normalizeMac(intent.getStringExtra(EXTRA_HVS_TARGET_ADDR)) : hvsTargetAddr;
+                String target = targetExtra;
                 boolean targetChanged = !equalMac(target, hvsTargetAddr);
                 boolean prefChanged = pref != qualityPreferred;
                 confirmedSpatialMode = mode;
@@ -219,6 +221,7 @@ public final class HuaweiSmartAudioBridge {
                         .putInt(KEY_SPATIAL_ROOM, room)
                         .putBoolean(KEY_HVS_ENABLED, hvsOn);
                 if (target != null) editor.putString(KEY_HVS_TARGET, target);
+                else editor.remove(KEY_HVS_TARGET);
                 if (faultChanged) editor.putInt(KEY_HVS_FAULT, fault);
                 editor.apply();
                 if (targetChanged) {
@@ -263,6 +266,7 @@ public final class HuaweiSmartAudioBridge {
                 HvsSmartAudioUiHooks.refreshUi();
             }
         }, stateFilter, "android.permission.BLUETOOTH_CONNECT", handler, Context.RECEIVER_EXPORTED);
+        receiverRegistered = true;
         HvsSmartAudioSppProxy.ensureSppExecutor();
         HvsSmartAudioSppProxy.startSppHeartbeat(handler);
         sendQuery();

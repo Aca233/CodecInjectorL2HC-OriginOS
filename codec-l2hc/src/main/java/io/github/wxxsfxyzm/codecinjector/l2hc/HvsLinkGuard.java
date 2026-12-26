@@ -400,8 +400,14 @@ final class HvsLinkGuard {
             if (!L2hcFeature.effectiveSmartQualityPreferred()) return false;
             BluetoothDevice device = HvsTargets.activeDevice(host);
             if (device == null) return false;
-            if (!HvsController.isTargetDevice(device)
-                    && !HvsTargets.isHuaweiHvsCandidate(device)) return false;
+            // 已登记目标时严格只处理目标本身；只有尚未登记目标时才允许 FreeClip 候选
+            // 兜底，避免目标离线时误切另一副华为耳机的 codec（极昼D）。
+            if (!HvsController.isTargetDevice(device)) {
+                if (HvsController.targetAddr() != null
+                        || !HvsTargets.isHuaweiHvsCandidate(device)) {
+                    return false;
+                }
+            }
             BluetoothCodecStatus live = host.codecStatus(device);
             BluetoothCodecConfig current = live != null ? live.getCodecConfig() : null;
             if (current == null) return false;
