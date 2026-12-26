@@ -641,7 +641,10 @@ final class HvsSmartAudioQualityHooks {
                     field.setAccessible(true);
                     Object helper = field.get(service);
                     if (helper == null) continue;
-                    Method publish = findPublishMethod(helper.getClass(), hdServiceEnumClass);
+                    // 必须命中原厂服务的内部回调（np.g$a.c）直接写 HdStatusBean 缓存；
+                    // 不能选到 np.b.d(String, e)，那是再发一条 MBB changeHdSwitch 命令（极昼D）。
+                    boolean innerCallback = helper.getClass().getEnclosingClass() == service.getClass();
+                    Method publish = findPublishMethod(helper.getClass(), hdServiceEnumClass, innerCallback);
                     if (publish == null) continue;
                     publish.setAccessible(true);
                     publish.invoke(helper, mac, value);
@@ -650,6 +653,7 @@ final class HvsSmartAudioQualityHooks {
                     return;
                 }
             }
+            log("stage=smart_audio_quality event=service_cache_publish_failed reason=no_callback addr=" + mac);
         } catch (Throwable error) {
             log("stage=smart_audio_quality event=service_cache_publish_failed error=" + error);
         }
@@ -759,8 +763,12 @@ final class HvsSmartAudioQualityHooks {
         return null;
     }
 
-    private static Method findPublishMethod(Class<?> helperClass, Class<?> enumClass) {
+    private static Method findPublishMethod(Class<?> helperClass, Class<?> enumClass,
+            boolean innerCallback) {
         if (enumClass == null) return null;
+        Method named = findMethodDeep(helperClass, "c", String.class, enumClass);
+        if (named != null && named.getReturnType() == void.class) return named;
+        if (!innerCallback) return null;
         List<Method> matches = new ArrayList<>();
         for (Class<?> c = helperClass; c != null && c != Object.class; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
@@ -772,8 +780,7 @@ final class HvsSmartAudioQualityHooks {
             }
             if (matches.size() > 1) break;
         }
-        if (matches.size() == 1) return matches.get(0);
-        return findMethodDeep(helperClass, "c", String.class, enumClass);
+        return matches.size() == 1 ? matches.get(0) : null;
     }
 
     private static boolean isQualityFirstEnum(Object value) {
