@@ -9,7 +9,13 @@ aeld="$root/codec-aeld/src/main/cpp"
 l2hc="$root/codec-l2hc/src/main/cpp"
 out="${TMPDIR:-/tmp}/codecinjector-host-tests"
 mkdir -p "$out"
-flags=(-std=c++20 -g -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fsanitize=address,undefined)
+sanitize=(-fsanitize=address,undefined)
+if ! echo 'int main(){}' | clang++ -x c++ "${sanitize[@]}" - -o "$out/.sanitize-probe" >/dev/null 2>&1; then
+    echo "NOTE: ASan/UBSan runtime is unavailable; building host tests without sanitizers" >&2
+    sanitize=()
+fi
+rm -f "$out/.sanitize-probe" "$out/.sanitize-probe.exe"
+flags=(-std=c++20 -g -Wall -Wextra -Werror -fno-exceptions -fno-rtti "${sanitize[@]}")
 core_sources=("$core"/codec_registry.cpp "$core"/factory.cpp "$core"/registration.cpp
               "$core"/vendor_dispatch.cpp)
 ssc_sources=()
@@ -36,7 +42,9 @@ done
 # Open SSC encoder/decoder (C): libopus CELT built with the SSC format changes.
 opus="$root/third_party/opus"
 open_dir="$ssc/open"
-clang -std=c11 -g -O1 -w -fsanitize=address,undefined -fno-sanitize=shift \
+c_sanitize=()
+if ((${#sanitize[@]})); then c_sanitize=("${sanitize[@]}" -fno-sanitize=shift); fi
+clang -std=c11 -g -O1 -w "${c_sanitize[@]}" \
     -DOPUS_BUILD -DCUSTOM_MODES -DVAR_ARRAYS -DHAVE_LRINTF -DSSC_FORMAT \
     -I"$opus/include" -I"$opus/celt" -I"$open_dir" "$opus"/celt/*.c "$open_dir"/*.c \
     "$root/codec-ssc/src/test/cpp/ssc_open_test.c" -lm -o "$out/ssc_open_test"

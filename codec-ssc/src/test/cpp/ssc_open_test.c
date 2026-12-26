@@ -6,6 +6,10 @@
 
 #include "ssc_open.h"
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 static double round_trip(int rate, int bitrate, int expected_size) {
     int32_t err = 1;
     void *enc = ssc_open_create(rate, 2, 24, &err);

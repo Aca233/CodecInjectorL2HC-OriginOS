@@ -12,7 +12,6 @@ uint32_t read_bytes;
 int processed;
 int encoded;
 int sent;
-int16_t first_sample;
 
 uint32_t read(uint8_t* out, uint32_t size) {
     const uint32_t n = size < available ? size : available;
@@ -21,10 +20,9 @@ uint32_t read(uint8_t* out, uint32_t size) {
     if (available != UINT32_MAX) available -= n;
     return n;
 }
-void process(int16_t* pcm, size_t frames) {
+void process(int16_t*, size_t frames) {
     assert(frames == kSamplesPerFrame);
     ++processed;
-    first_sample = pcm[0];
 }
 int encode(void*, const int16_t*, uint8_t* out, size_t capacity) {
     assert(capacity > kAuSizeMax);

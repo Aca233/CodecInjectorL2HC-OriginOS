@@ -319,7 +319,7 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
 - [~] 栈侧 vendor codec 表无 `0x4C37` 条目 → `Unsupported codec vendor_id: 0x27d` 刷屏；系统蓝牙栈自身 info 打印，本模块无法安全消除，确认不影响功能，先忽略。
 - [x] `echo_lcb_missing` 每 ~5s 一行噪声 — 已改为首次缺失只打印一次，发送成功后复位（2026-12-25）
 - [~] `stack.cpp` 硬编码 `/apex/.../libbluetooth_jni.so` 与偏移 — 镜像路径已改为 `dl_iterate_phdr` 记录实际 `dlpi_name`（不再写死 APEX 路径）；`+0x1fe` SCB state 偏移仍依赖 Android 17 布局，Android 16 需实机再校准。
-- [ ] 本机无 host `clang++`，`scripts/host-tests.sh` 跑不了（装 clang 或适配 NDK 交叉编译）。
+- [x] host `clang++` 已装到 `G:\L2HC\work\tools\llvm-host\mingw64\bin`（clang 23.1.8），`scripts/host-tests.sh` 全部测试通过；Windows MinGW 无 ASan/UBSan 运行时，脚本检测不到时自动降级为无 sanitizer 构建并打印 NOTE；顺手修复 clang 23 下的默认成员初始化与 `M_PI`/未使用变量测试夹具兼容问题（2026-12-26，极昼D）。
 
 ---
 ---
