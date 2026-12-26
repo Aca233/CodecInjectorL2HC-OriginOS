@@ -8,7 +8,6 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.os.Handler;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.view.View;
 import io.github.libxposed.api.XposedInterface;
@@ -27,6 +26,14 @@ import static io.github.wxxsfxyzm.codecinjector.l2hc.HvsSmartAudioReflect.*;
 final class HvsSmartAudioQualityHooks {
     private HvsSmartAudioQualityHooks() {
     }
+
+    // 原厂 SmartHd 服务 g(String, e) 的 hook 信息；用于自动 HVS 偏好变化时走原厂服务，
+    // 这样 np.g 的 HdSwitch 缓存也会更新，自动切换卡片才能看到真实的互斥状态（极昼D）。
+    static volatile Object hdServiceInstance;
+    static volatile Method hdServiceSetMethod;
+    static volatile Class<?> hdServiceEnumClass;
+    static final AtomicInteger serviceSetSeq = new AtomicInteger();
+    private static volatile WeakReference<Object> dualConnectCardRef;
 
     // ---------------- 质量优先（声音质量优先 / 连接质量优先） ----------------
 
@@ -56,6 +63,54 @@ final class HvsSmartAudioQualityHooks {
                     .intercept(chain -> false);
         }
 
+        // 恢复原厂双向互斥：ConfigBean.SoundQuality.isDualConnectDHMutualExclusion
+        // 是原厂唯一的互斥总开关（SoundPreferenceView -> SmartHdView.f11914y ->
+        // wk.e.Oj(isShowDialog) -> SmartHdView.U6 原厂 NewCustomDialog；
+        // AudioSettingActivity -> DualConnectSwitchCard.setDualConnectDHMutualExclusion
+        // -> DualConnectSwitchCard.c1 原厂 NewCustomDialog）。
+        // 非华为机服务端配置缺省 false，导致两个原厂弹窗与互斥链全部失效。
+        // 这里只放行原厂标志，让原厂逻辑与原厂 NewCustomDialog 完整生效，
+        // 不再自写 AlertDialog 或自写互斥流程。
+        Method dualMutex = single(bridge, MethodMatcher.create()
+                .declaredClass(sqClass)
+                .name("isDualConnectDHMutualExclusion")
+                .returnType("boolean")
+                .paramTypes(), loader, "sound_quality_dual_mutex");
+        if (dualMutex != null) {
+            xposed.hook(dualMutex).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> true);
+        }
+        try {
+            Method setDualMutex = loader.loadClass(
+                    "com.huawei.audiodevicekit.dualconnect.view.DualConnectSwitchCard")
+                    .getDeclaredMethod("setDualConnectDHMutualExclusion", boolean.class);
+            xposed.hook(setDualMutex).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object card = chain.getThisObject();
+                        dualConnectCardRef = new WeakReference<>(card);
+                        boolean arg = (Boolean) chain.getArg(0);
+                        if (arg) return chain.proceed();
+                        java.util.Map<Field, Boolean> before = new java.util.HashMap<>();
+                        for (Field f : card.getClass().getDeclaredFields()) {
+                            if (f.getType() != boolean.class) continue;
+                            f.setAccessible(true);
+                            before.put(f, (Boolean) f.get(card));
+                        }
+                        Object result = chain.proceed();
+                        for (java.util.Map.Entry<Field, Boolean> e : before.entrySet()) {
+                            Field f = e.getKey();
+                            if (Boolean.TRUE.equals(e.getValue()) != Boolean.TRUE.equals(f.get(card))) {
+                                f.setAccessible(true);
+                                f.set(card, true);
+                                break;
+                            }
+                        }
+                        return result;
+                    });
+            log("stage=smart_audio_quality event=dual_mutex_hook");
+        } catch (Throwable error) {
+            log("stage=smart_audio_quality event=dual_mutex_hook_failed error=" + error);
+        }
         // 1) 内联“音质偏好”卡片：即使 ConfigBean 为空被原逻辑整体隐藏，也强制显示并
         //    初始化子 SmartHdView（sound_smart_hd）。
         String soundPrefClass = "com.huawei.audiodevicekit.qualitymode.SoundPreferenceView";
@@ -125,6 +180,13 @@ final class HvsSmartAudioQualityHooks {
         if (smartHdJ5 != null) {
             xposed.hook(smartHdJ5).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
+                        // SoundPreferenceView 在无服务端 ConfigBean 时不会传互斥标志；
+                        // 直接把官方 Bundle 的 is_dual_connect_mutual_exclusion 打开，
+                        // 让 SmartHdView.f11914y=true，原厂 wk.e.Oj 走互斥弹窗分支。
+                        Bundle args = (Bundle) chain.getArg(0);
+                        if (args != null) {
+                            args.putBoolean("is_dual_connect_mutual_exclusion", true);
+                        }
                         Object result = chain.proceed();
                         Object view = chain.getThisObject();
                         smartHdViewRef = new WeakReference<>(view);
@@ -158,24 +220,60 @@ final class HvsSmartAudioQualityHooks {
             log("stage=smart_audio_quality event=state_hooks_failed error=" + error);
         }
 
-        // 4) 点击写入：SmartHdRepository.Rh(String, boolean, boolean) 原逻辑发 MBB 请求；
-        //    跨版本用日志字符串定位，改为本地持久化 + 广播给蓝牙进程，并刷新单选态。
+        // 4) 点击写入：SmartHdRepository.Oj(String, boolean, boolean) 完全放行原厂逻辑。
+        //    isShowDialog=true 时原厂走 s5.b.y0 -> SmartHdView.U6 原厂互斥确认框，
+        //    确认后由 wk.e.vm 关双连接再下发 QUALITY_FIRST；不再自写互斥/弹窗。
         Method smartHdRh = single(bridge, MethodMatcher.create()
                 .usingStrings("click SmartHdView setCodec isOpen %s isShowDialog %s ")
                 .returnType("void")
                 .paramTypes("java.lang.String", "boolean", "boolean"), loader, "smart_hd_set");
-        if (smartHdRh != null) {
-            xposed.hook(smartHdRh).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        boolean preferred = (Boolean) chain.getArg(1);
-                        onUserQualityPreference(preferred);
-                        log("stage=smart_audio_quality event=user_set preferred=" + preferred + " src=smart_hd");
-                        Object view = smartHdViewRef != null ? smartHdViewRef.get() : null;
-                        applySmartHdView(view, preferred);
-                        return null;
-                    });
+
+        // 4.1) 原厂 SmartHd 服务层 g(String, e) 是所有质量偏好写入的汇合点：
+        //     用户点选、弹窗确认关闭双连接、自动切换确认关闭声音质量优先都会经过这里。
+        //     放行原链发送 MBB，然后同步模块本地偏好和蓝牙进程，保证互斥状态不被旧值覆盖。
+        Method serviceMarker = single(bridge, MethodMatcher.create()
+                .usingStrings("sdk service notifyStatus")
+                .returnType("void"), loader, "smart_hd_service_marker");
+        if (serviceMarker != null) {
+            Class<?> serviceClass = serviceMarker.getDeclaringClass();
+            Method serviceSet = null;
+            for (Method m : serviceClass.getDeclaredMethods()) {
+                Class<?>[] ps = m.getParameterTypes();
+                if (m.getReturnType() == void.class && ps.length == 2
+                        && ps[0] == String.class && ps[1].isEnum()) {
+                    serviceSet = m;
+                    hdServiceEnumClass = ps[1];
+                    break;
+                }
+            }
+            if (serviceSet != null) {
+                hdServiceSetMethod = serviceSet;
+                xposed.hook(serviceSet).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object service = chain.getThisObject();
+                            hdServiceInstance = service;
+                            String mac = (String) chain.getArg(0);
+                            boolean preferred = isQualityFirstEnum(chain.getArg(1));
+                            Object result = chain.proceed();
+                            serviceSetSeq.incrementAndGet();
+                            log("stage=smart_audio_quality event=service_set preferred=" + preferred
+                                    + " addr=" + mac + " via=original");
+                            applyQualityPreferenceFromService(preferred, "service_set");
+                            publishSmartHdCache(mac, preferred);
+                            return result;
+                        });
+                log("stage=smart_audio_quality event=service_hook class=" + serviceClass.getName()
+                        + " set=" + serviceSet.getName());
+            } else {
+                log("stage=smart_audio_quality event=service_hook_failed reason=no_enum_setter");
+            }
+        } else {
+            log("stage=smart_audio_quality event=service_hook_failed reason=no_marker");
         }
 
+        // 4.2) 反向互斥同样完全放行原厂 DualConnectSwitchCard.V -> c1：
+        //      isDualConnectDHMutualExclusion=true 时原厂弹 NewCustomDialog，
+        //      确认后由 f0 下发 CONNECT_FIRST 再开启双连接；不再自写弹窗。
         // 5) 兼容旧的“智能高清”开关（quality_switch）：只有设备配置本身打开 isSupportSmart 时才出现，
         //    不再强行置 true，避免把“智能高清”误当成“声音质量优先”。
         Method report = single(bridge, MethodMatcher.create()
@@ -215,7 +313,9 @@ final class HvsSmartAudioQualityHooks {
             xposed.hook(oa).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         boolean preferred = (Boolean) chain.getArg(1);
-                        onUserQualityPreference(preferred);
+                        String mac = (String) chain.getArg(0);
+                        boolean viaService = HvsSmartAudioEarbudQuality.send(mac, preferred);
+                        if (!viaService) onUserQualityPreference(preferred);
                         notifyQualityPresenter(chain.getThisObject(), preferred);
                         return null;
                     });
@@ -298,6 +398,7 @@ final class HvsSmartAudioQualityHooks {
 
     private static Bundle buildSmartHdBundle(Object section, Bundle fallback) {
         Bundle bundle = fallback != null ? new Bundle(fallback) : new Bundle();
+        bundle.putBoolean("is_dual_connect_mutual_exclusion", true);
         if (section == null) return bundle;
         try {
             Method mac = findMethodDeep(section.getClass(), "getCurrentDeviceMac");
@@ -471,12 +572,144 @@ final class HvsSmartAudioQualityHooks {
         }
     }
 
+    /**
+     * 把当前质量偏好写回原厂 HdThirdPartyService 的 HdStatusBean 缓存（调用原厂 np.g$a.c，
+     * 与原厂 MBB 回包走同一路径），保证 HVS 自动切声音质量优先后，
+     * DualConnectSwitchCard.V() 能读到 QUALITY_FIRST 并进入原厂互斥确认框（极昼D）。
+     */
+    /** 原厂 Y0 关闭双连接后刷新已存在的 DualConnectSwitchCard 开关显示（极昼D）。 */
+    static void refreshDualConnectCard(boolean checked) {
+        Object card = dualConnectCardRef != null ? dualConnectCardRef.get() : null;
+        if (card == null) return;
+        try {
+            Method set = findMethodDeep(card.getClass(), "setSwitchCheck", boolean.class);
+            if (set == null) return;
+            set.setAccessible(true);
+            set.invoke(card, checked);
+            log("stage=smart_audio_quality event=dual_card_refresh checked=" + checked);
+        } catch (Throwable error) {
+            log("stage=smart_audio_quality event=dual_card_refresh_failed error=" + error);
+        }
+    }
+    static void publishSmartHdCache(String mac, boolean preferred) {
+        if (mac == null || hdServiceEnumClass == null) return;
+        try {
+            Object service = hdServiceInstance;
+            if (service == null) service = resolveHdService();
+            if (service == null) return;
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object value = Enum.valueOf((Class<? extends Enum>) hdServiceEnumClass,
+                    preferred ? "QUALITY_FIRST" : "CONNECT_FIRST");
+            for (Class<?> c = service.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Field field : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) continue;
+                    field.setAccessible(true);
+                    Object helper = field.get(service);
+                    if (helper == null) continue;
+                    Method publish = findMethodDeep(helper.getClass(), "c",
+                            String.class, hdServiceEnumClass);
+                    if (publish == null) continue;
+                    publish.setAccessible(true);
+                    publish.invoke(helper, mac, value);
+                    log("stage=smart_audio_quality event=service_cache_publish preferred="
+                            + preferred + " addr=" + mac + " helper=" + helper.getClass().getName());
+                    return;
+                }
+            }
+        } catch (Throwable error) {
+            log("stage=smart_audio_quality event=service_cache_publish_failed error=" + error);
+        }
+    }
     private static void onUserQualityPreference(boolean preferred) {
         qualityPreferred = preferred;
         Context context = currentContext();
         if (context != null) prefs(context).edit().putBoolean(KEY_QUALITY_PREF, preferred).apply();
         send(new Intent(ACTION_QUALITY_SET).putExtra(EXTRA_QUALITY_PREFERRED, preferred));
+        HvsSmartAudioUiHooks.refreshUi();
         log("stage=smart_audio_quality event=user_set preferred=" + preferred);
+    }
+
+    private static void applyQualityPreferenceFromService(boolean preferred, String source) {
+        boolean changed = qualityPreferred != preferred;
+        qualityPreferred = preferred;
+        Context context = currentContext();
+        if (context != null) prefs(context).edit().putBoolean(KEY_QUALITY_PREF, preferred).apply();
+        if (changed) send(new Intent(ACTION_QUALITY_SET).putExtra(EXTRA_QUALITY_PREFERRED, preferred));
+        HvsSmartAudioUiHooks.refreshUi();
+        log("stage=smart_audio_quality event=applied preferred=" + preferred
+                + " src=" + source + " changed=" + changed);
+    }
+
+    /**
+     * 通过原厂 SmartHd 服务 g(String, e) 下发偏好；会同时触发原厂 MBB 发送和
+     * np.g 的 HdSwitch 缓存更新，供 SmartHdView/DualConnectSwitchCard 互斥判断使用（极昼D）。
+     */
+    static boolean setViaSmartHdService(String mac, boolean preferred) {
+        if (mac == null || mac.isEmpty()) return false;
+        try {
+            Method set = hdServiceSetMethod;
+            Class<?> enumClass = hdServiceEnumClass;
+            if (set == null || enumClass == null) return false;
+            Object service = hdServiceInstance;
+            if (service == null) service = resolveHdService();
+            if (service == null) return false;
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object value = Enum.valueOf((Class<? extends Enum>) enumClass,
+                    preferred ? "QUALITY_FIRST" : "CONNECT_FIRST");
+            set.setAccessible(true);
+            set.invoke(service, mac, value);
+            log("stage=smart_audio_quality event=earbud_set_sent preferred=" + preferred
+                    + " value=" + (preferred ? 1 : 0) + " addr=" + mac + " via=SmartHdService");
+            return true;
+        } catch (Throwable error) {
+            log("stage=smart_audio_quality event=earbud_set_service_failed preferred=" + preferred
+                    + " addr=" + mac + " error=" + error);
+            return false;
+        }
+    }
+
+    private static Object resolveHdService() {
+        try {
+            ClassLoader loader = HuaweiSmartAudioBridge.appLoader;
+            if (loader == null) return null;
+            Class<?> router = Class.forName("fg.a", false, loader);
+            Class<?> contract = Class.forName("xf.a", false, loader);
+            Method get = router.getDeclaredMethod("a", Class.class, String.class);
+            get.setAccessible(true);
+            Object service = get.invoke(null, contract, "/smarthdmodule/service/HdThirdPartyService");
+            if (service != null) hdServiceInstance = service;
+            return service;
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
+    private static boolean isQualityFirstEnum(Object value) {
+        if (value == null) return false;
+        try {
+            Method getValue = value.getClass().getMethod("getValue");
+            Object v = getValue.invoke(value);
+            if (v instanceof Integer) return ((Integer) v) == 1;
+        } catch (Throwable ignored) {
+        }
+        return value instanceof Enum && ((Enum<?>) value).name().contains("QUALITY");
+    }
+
+    private static boolean hasSmartHdService(Object repo) {
+        if (repo == null) return false;
+        for (Class<?> c = repo.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field field : c.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                String typeName = field.getType().getName();
+                if (!typeName.equals("xf.a") && !typeName.endsWith(".xf.a")) continue;
+                try {
+                    field.setAccessible(true);
+                    if (field.get(repo) != null) return true;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
     }
 
 }

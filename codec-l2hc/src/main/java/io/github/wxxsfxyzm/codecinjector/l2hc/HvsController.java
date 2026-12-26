@@ -34,6 +34,7 @@ final class HvsController {
     private static volatile String hvsTargetAddr;
     private static volatile boolean hvsTargetConnected;
     private static volatile int hvsFault;
+    private static volatile boolean pendingHvsQualityToast;
 
     private HvsController() {
     }
@@ -126,6 +127,12 @@ final class HvsController {
 
     /** 资产就绪后再把持久化的 HVS 状态写入 native/MBB，确保缺资产时 fail-closed（极昼D）。 */
     private static void applyRestoredHvsState(BluetoothHost host) {
+        if (hvsEnabled) {
+            // 兼容旧版本保存状态：已开启 HVS 但偏好仍为连接质量优先时静默纠正为声音质量优先，
+            // 保留用户原来的固定码率档，不改成自适应；显示表未就绪时挂起补升（极昼D）。
+            L2hcFeature.enableSmartQualityPreferenceFromHvs(host.context);
+            L2hcFeature.schedulePendingHvsQualityUpgrade(host);
+        }
         L2hcNative.nativeSetHvsEnabled(hvsEnabled);
         L2hcNative.nativeSetHvsMode(hvsMode);
         L2hcNative.nativeSetHvsRoom(hvsRoom);
@@ -136,6 +143,7 @@ final class HvsController {
         L2hcFeature.log("stage=hvs_asset event=applied_after_ready enabled=" + hvsEnabled
                 + " mode=" + hvsMode + " target=" + hvsTargetAddr);
         sendSmartAudioState(host.context);
+        if (hvsEnabled) HvsLinkGuard.syncPreferredCodec(host, "hvs_restore");
     }
 
     private static void registerConnectionListener(final BluetoothHost host) {
@@ -168,6 +176,7 @@ final class HvsController {
                         }
                     }, 2500L);
                 }
+
                 if (!hvsWearManual) {
                     int resolved = HvsRoomMapper.wearingModeForProductName(
                             HvsTargets.safeDeviceName(device));
@@ -259,6 +268,7 @@ final class HvsController {
                     boolean preferred = intent.getBooleanExtra(
                             HuaweiSmartAudioBridge.EXTRA_QUALITY_PREFERRED, true);
                     L2hcFeature.applySmartQuality(ctx, preferred);
+
                 } else if (HuaweiSmartAudioBridge.ACTION_SPATIAL_SET.equals(action)) {
                     int mode = intent.getIntExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_MODE, 0);
                     applySmartSpatial(ctx, mode, host);
@@ -490,6 +500,14 @@ final class HvsController {
         if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
         hvsEnabled = enable;
         if (enable) {
+            if (L2hcFeature.enableSmartQualityPreferenceFromHvs(ctx)) {
+                // 不再对齐原厂的“仅激活期锁定”：开启 HVS 时直接把保存偏好改为声音质量优先，
+                // 保留用户已选的固定码率档（如 640）；显示表未就绪时挂起，等 L2HC 初始化补升（极昼D）。
+                pendingHvsQualityToast = true;
+            }
+            L2hcFeature.schedulePendingHvsQualityUpgrade(host);
+        }
+        if (enable) {
             // 仅当当前设备是 HVS 候选设备（华为产品名命中或当前是 L2HC）时才更新目标，
             // 防止在 SSC / AAC-ELD 连接上误把非目标设备记为 HVS 目标（极昼D）。
             BluetoothDevice active = HvsTargets.activeDevice(host);
@@ -519,6 +537,9 @@ final class HvsController {
         }
         L2hcMbbSpatial.get().updateHvsState(hvsEnabled, hvsMode);
         persistHvsEnabledMode();
+        HvsLinkGuard.syncPreferredCodec(host, hvsEnabled
+                ? (wasEnabled && hvsMode != oldMode ? "spatial_mode" : "spatial_enable")
+                : "spatial_disable");
         L2hcFeature.log("stage=smart_audio_spatial event=applied enabled=" + hvsEnabled
                 + " mode=" + hvsMode + " user_room=" + hvsUserRoom
                 + " room_index=" + hvsRoom + " wear=" + hvsWearMode);
@@ -590,22 +611,28 @@ final class HvsController {
         if (ctx == null) return;
         try {
             refreshHvsFault("state");
+            boolean hvsReady = hvsEnabled && HvsAssetInstaller.isReady();
+            boolean qualityEffective = L2hcFeature.smartQualityPreferred;
+
+            boolean qualityAutoHvs = pendingHvsQualityToast;
+            pendingHvsQualityToast = false;
             BroadcastOptions options = BroadcastOptions.makeBasic();
             options.setShareIdentityEnabled(true);
             Intent state = new Intent(HuaweiSmartAudioBridge.ACTION_STATE)
                     .setPackage(HuaweiSmartAudioBridge.PACKAGE)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_PREFERRED,
-                            L2hcFeature.smartQualityPreferred)
+                            qualityEffective)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_MODE,
                             L2hcFeature.qualityMode)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_ENABLED,
-                            hvsEnabled && HvsAssetInstaller.isReady())
+                            hvsReady)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_MODE,
-                            hvsEnabled && HvsAssetInstaller.isReady() ? hvsMode : 0)
+                            hvsReady ? hvsMode : 0)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_MODE, hvsMode)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, hvsUserRoom)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_TARGET_ADDR, hvsTargetAddr)
-                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_FAULT, hvsFault);
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_FAULT, hvsFault)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_AUTO_HVS, qualityAutoHvs);
             ctx.sendBroadcast(state, null, options.toBundle());
         } catch (Throwable error) {
             L2hcFeature.log("stage=smart_audio event=state_send_error error=" + error);

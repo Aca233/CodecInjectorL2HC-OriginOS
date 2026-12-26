@@ -10,6 +10,12 @@
 > 优先级：**P0** = PR 合入阻塞项（reviewer 明确不放行）；**P1** = 合入前应补的护栏；**P2** = 后续清理。
 > 勾选框留空即未完成；做完把 `[ ]` 改成 `[x]` 并在括号里写验证方式。
 
+## 2026-12-26 HVS 质量偏好/互斥收尾（space，极昼D）
+
+- [x] **恢复原厂双向互斥** — 删除自写 AlertDialog/双连接查询流程；只补原厂 `is_dual_connect_mutual_exclusion` 标志（`SoundQuality.isDualConnectDHMutualExclusion`、`SmartHdView.j5`/内联 Bundle、`setDualConnectDHMutualExclusion`），点击完全走原厂 `mp.e.Rh → q5/uk` 与 `DualConnectSwitchCard.V → u0` 流程；真机验证两个方向原厂弹窗与互斥正常。
+- [x] **HVS 自动切声音质量优先同步原厂缓存** — 通过原厂 `np.g$a.c` 更新 `HdStatusBean.hdSwitch`，并在智慧音频收到状态时补同步，`DualConnectSwitchCard.V()` 能正确识别 `QUALITY_FIRST` 进入原厂互斥确认。
+- [x] **HVS 开启自动关闭多设备连接** — 多设备/音频连接自动切换为开时打开 HVS，调用原厂 `q9.b.v().u0` 查询、`Y0(false)` 关闭，同步 `lg.k` 缓存并刷新双连接卡片；真机日志 `dual_ensure_status=1 → dual_disable_sent → onSuccess → dual_card_refresh checked=false` 验证通过。
+- [x] **版本号对齐上游** — `1.0.7 / 132`。
 ---
 
 ## 合 main 前最终审查待办（2026-12-25，space @ 18f33e7，极昼D）
@@ -122,7 +128,7 @@
   - 验收：调整 feature 顺序或临时缺失 SSC bridge 时，L2HC 质量项仍挂在预期分组且不影响 SSC 设置项。
 
 - [ ] **M17 收敛超大文件与单文件编排复杂度**
-  - 进展（极昼D）：已把 `HvsSmartAudioUiHooks` 的质量优先 hooks 拆到 `HvsSmartAudioQualityHooks`（原文件约 881 行降到约 430 行）；`HvsController` / `L2hcMbbSpatial` / `L2hcFeature` / `hvs_stage.cpp` 的进一步拆分留作后续纯重构提交，避免与本次行为修复混在一起。
+  - 进展（极昼D）：已把 `HvsSmartAudioUiHooks` 的质量优先 hooks 拆到 `HvsSmartAudioQualityHooks`（原文件约 881 行降到约 430 行，2026-12-26 互斥/缓存修复后该文件增至约 700 行）；`HvsController` / `L2hcMbbSpatial` / `L2hcFeature` / `hvs_stage.cpp` 的进一步拆分留作后续纯重构提交，避免与本次行为修复混在一起。
   - 文件：`L2hcFeature.java`（约 871 行）、`L2hcMbbSpatial.java`（约 924 行）、`HvsSmartAudioUiHooks.java`（约 829 行）、`HvsController.java`（约 625 行）、`codec-l2hc/src/main/cpp/hvs_stage.cpp`（约 855 行）。
   - 现状：HVS 功能已拆出部分类，但上述文件仍承担大量反射、状态编排或 native 分支，阅读、审查和回滚成本偏高。
   - 做法：按职责继续拆分为小状态类/纯函数（不改变协议与 hook 顺序），补齐现有单测覆盖；纯重构单独提交，不与行为修复混在一起。
@@ -245,7 +251,7 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
   - 验收：SSC/AAC-ELD 真机播放时 logcat 无 `start_retry` / `handle_writeback`；
     L2HC START 失败时仍命中重试、`deviceIds` 蓝牙、`STARTED`。
 
-- [ ] **R2.2 修 session restart 的误触发门控（已并入上方 M1 重做）** — ⚠️ 2026-12-25 复审更正：原判断“SSC/AAC-ELD 切采样率不应触发 session_restart”不成立；上游依赖该逻辑完成 SSC 48↔96 重建与 software/offload 身份切换。当前隔离实现使 SSC/AAC-ELD 的 `session_registered` 失效并回退会话重建，按上方 **M1** 恢复，不再按旧条目实现。
+- [x] **R2.2 修 session restart 的误触发门控（已并入上方 M1 重做）** — ⚠️ 2026-12-25 复审更正：原判断“SSC/AAC-ELD 切采样率不应触发 session_restart”不成立；上游依赖该逻辑完成 SSC 48↔96 重建与 software/offload 身份切换。当前隔离实现使 SSC/AAC-ELD 的 `session_registered` 失效并回退会话重建，按上方 **M1** 恢复，不再按旧条目实现。
 
 - [x] **R2.3 其余公共 hook 逐条过一遍"非 L2HC 短路"** — 已满足（2026-12-25 核对）：`VendorDispatch`、`route_codec_info`、`route_set_codec_config` 均先按 `codec_for_index/info` 命中本模块插件，否则走 original 且不打点
   - 范围：`vendor_dispatch.cpp`、`stack.cpp:364-433` 的 `route_codec_info` /

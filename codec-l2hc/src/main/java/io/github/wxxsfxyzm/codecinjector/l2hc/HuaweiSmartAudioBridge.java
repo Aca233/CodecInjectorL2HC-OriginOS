@@ -19,6 +19,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
+import android.widget.Toast;
 import io.github.libxposed.api.XposedInterface;
 import io.github.wxxsfxyzm.codecinjector.core.Prefs;
 import java.lang.ref.WeakReference;
@@ -82,6 +83,8 @@ public final class HuaweiSmartAudioBridge {
     public static final String EXTRA_SPATIAL_ROOM = "spatial_room";
     // HVS fail-closed 故障码：0=正常，1=LIB_UNAVAILABLE，2=ASSET_MISSING，3=ROOM_SIZE_BAD，4=SETPARA_FAILED，5=INIT_FAILED（极昼D）。
     public static final String EXTRA_HVS_FAULT = "hvs_fault";
+    // HVS 开启触发自动切换声音质量优先时的一次性提示标记（极昼D）。
+    public static final String EXTRA_QUALITY_AUTO_HVS = "quality_auto_hvs";
     // HVS 目标设备地址，用于 SmartAudio 侧把空间音频 UI/SPP 代理限制在目标设备。
     public static final String EXTRA_HVS_TARGET_ADDR = "hvs_target_addr";
     // SmartAudio SPP 代理对端设备地址，用于蓝牙进程过滤非目标设备帧。
@@ -192,6 +195,7 @@ public final class HuaweiSmartAudioBridge {
                     return;
                 }
                 boolean pref = intent.getBooleanExtra(EXTRA_QUALITY_PREFERRED, qualityPreferred);
+                boolean qualityAutoHvs = intent.getBooleanExtra(EXTRA_QUALITY_AUTO_HVS, false);
                 int mode = clamp(intent.getIntExtra(EXTRA_SPATIAL_MODE, spatialMode), 0, 2);
                 int room = clamp(intent.getIntExtra(EXTRA_SPATIAL_ROOM, spatialRoom), 0, 4);
                 int fault = intent.getIntExtra(EXTRA_HVS_FAULT, hvsFault);
@@ -201,6 +205,7 @@ public final class HuaweiSmartAudioBridge {
                 String targetExtra = normalizeMac(intent.getStringExtra(EXTRA_HVS_TARGET_ADDR));
                 String target = targetExtra != null ? targetExtra : hvsTargetAddr;
                 boolean targetChanged = !equalMac(target, hvsTargetAddr);
+                boolean prefChanged = pref != qualityPreferred;
                 confirmedSpatialMode = mode;
                 confirmedSpatialRoom = room;
                 qualityPreferred = pref;
@@ -218,6 +223,30 @@ public final class HuaweiSmartAudioBridge {
                 editor.apply();
                 if (targetChanged) {
                     log("stage=smart_audio event=target addr=" + target);
+                }
+                if (prefChanged) {
+                    // 蓝牙进程的偏好变化（典型：开 HVS 自动切声音质量优先）也要同步下发
+                    // 到耳机侧；用户点击路径已在 onUserQualityPreference 前下发过（极昼D）。
+                    HvsSmartAudioEarbudQuality.send(target, pref);
+                    log("stage=smart_audio_quality event=sync_earbud preferred=" + pref);
+                }
+                // 不论是否刚从蓝牙进程收到偏好变化，都把当前偏好写回原厂 HdStatusBean 缓存，
+                // 防止 HVS 自动切换或进程重建后 DualConnectSwitchCard 读到旧缓存而放过互斥（极昼D）。
+                HvsSmartAudioQualityHooks.publishSmartHdCache(target, pref);
+                if (pref && hvsOn && target != null) {
+                    // 开 HVS 会自动切声音质量优先；原厂互斥要求此时关闭“音频连接自动切换/多设备连接”，
+                    // 走原厂 MBB 命令关闭并刷新卡片（极昼D）。
+                    HvsSmartAudioEarbudQuality.ensureDualConnectOff(target,
+                            qualityAutoHvs ? "hvs_auto" : "state_sync");
+                }
+                if (qualityAutoHvs) {
+                    try {
+                        Toast.makeText(ctx, "高清空间音频已开启，已切换为声音质量优先",
+                                Toast.LENGTH_SHORT).show();
+                    } catch (Throwable error) {
+                        log("stage=smart_audio event=quality_auto_toast_error error=" + error);
+                    }
+                    log("stage=smart_audio event=quality_auto_toast");
                 }
                 HvsSmartAudioSppProxy.onHvsStateChanged();
                 log("stage=smart_audio event=state preferred=" + pref + " spatial=" + mode
