@@ -1,8 +1,8 @@
 # 华为智慧音频（com.huawei.smartaudio）跨版本联动（极昼D）
 
-对象：`G:\DB\华为智慧音频.apk`，package `com.huawei.smartaudio`，versionName `2.0.7.321`，17 个 dex + ArkUI-X 容器；核心逻辑仍在 Java dex 中。
+对象：`<workspace>/华为智慧音频.apk`，package `com.huawei.smartaudio`，versionName `2.0.7.321`，17 个 dex + ArkUI-X 容器；核心逻辑仍在 Java dex 中。
 
-本次在 `G:\DB\CodecInjector` 新增 `HuaweiSmartAudioBridge.java`，并修改 `L2hcFeature.java`，实现：
+本次在 `<workspace>/CodecInjector` 新增 `HuaweiSmartAudioBridge.java`，并修改 `L2hcFeature.java`，实现：
 
 1. 开启“本机设置 -> 音质偏好 -> 声音质量优先 / 连接质量优先”。
 2. 开启主页“高清空间音频”卡片（关闭/跟随/固定 + 空间模式：默认/听书/影院/音乐厅）。
@@ -110,7 +110,7 @@ SmartAudio 2.0.7.321 中“独立空间音频”不是另一个单独开关，�
 这样在非华为手机上也能稳定呈现“只有高清空间音频、没有普通空间音频”的效果；若以后要调试独立 HVS，可临时移除/关闭 `setIndHvs` 与 `setIndHvsFromMbb` 两个拦截再走上游 `L2hcMbbSpatial` 的独立能力探测。
 ## 安装与验证
 
-1. 编译产物：`G:\DB\CodecInjector\app\build\outputs\apk\debug\app-debug.apk`（`codec-l2hc` 已加入 `implementation "org.luckypray:dexkit:2.3.1"`，APK 内已确认包含 `lib/arm64-v8a/libdexkit.so`）。
+1. 编译产物：`<project>/app\build\outputs\apk\debug\app-debug.apk`（`codec-l2hc` 已加入 `implementation "org.luckypray:dexkit:2.3.1"`，APK 内已确认包含 `lib/arm64-v8a/libdexkit.so`）。
 2. LSPosed 中启用 CodecInjector 后，**作用域需同时勾选 `com.huawei.smartaudio`（华为智慧音频）**；已运行的话强制停止并重新打开 App。
 3. 看日志：
    ```powershell
@@ -202,7 +202,7 @@ SmartAudio 2.0.7.321 中“独立空间音频”不是另一个单独开关，�
 - 修复（`L2hcFeature.registerAutoSelect`）：HVS 开启且当前非 L2HC 时不再原地 reconfig，而改为安全重连流程：
   1. 从 `getCodecsSelectableCapabilities()` 选取 L2HC 候选并以 `BluetoothHost.codecConfig(candidate, sampleRateBit(savedRateHz()))` 缓存配置，记 `hvs_reconnect_repair=1` 后调用 `host.disconnectA2dp(device)`；同一 addr 15s 冷却，避免反复断连（`hvs_repair_skip_recent=1`）。
   2. A2DP 进入 `STATE_DISCONNECTED` 时（若为 repair pending），延迟 800ms 在断开状态写入 L2HC preference（`repair_pref_set`），再调用 `host.connectA2dp(device)`（`repair_connect_sent`），使耳机从初始协商就直接走 L2HC，避开运行中 AAC→L2HC 的 APM 动态改配缺陷；若重连仍回落 AAC，则冷却期内保留 AAC（能正常出声，不出扬声器）。
-- 真机验证：新增调试广播 `io.github.wxxsfxyzm.codecinjector.action.HVS_RECONNECT_TEST`（复用同一 `hvsRepairPending` 流程，用于不依赖真实回连时序地验证机制）。实机日志依次 `repair_test disconnect_sent addr=C0:E5:79:96:48:4E cfg=true` → `repair_disconnected` → `repair_pref_set` → `repair_connect_sent`，约 8 秒后 `Current Codec: L2HC`、`Streaming: true`、`State Machine: Started`、`STREAM_MUSIC Devices: bt_a2dp(80)`，未再出现 APM -38 与扬声器回落。验证后已恢复用户原先的空间音频关闭状态（`spatial_mode=0`）。
+- 真机验证：新增调试广播 `io.github.wxxsfxyzm.codecinjector.action.HVS_RECONNECT_TEST`（复用同一 `hvsRepairPending` 流程，用于不依赖真实回连时序地验证机制）。实机日志依次 `repair_test disconnect_sent addr=<redacted-mac> cfg=true` → `repair_disconnected` → `repair_pref_set` → `repair_connect_sent`，约 8 秒后 `Current Codec: L2HC`、`Streaming: true`、`State Machine: Started`、`STREAM_MUSIC Devices: bt_a2dp(80)`，未再出现 APM -38 与扬声器回落。验证后已恢复用户原先的空间音频关闭状态（`spatial_mode=0`）。
 - 头部追踪未解决（上下文）：SmartAudio SPP 代理发出 `2B A7`（已改为携带 `resolveHarmonyVersion()`=4.2 TLV）与 `2B 58`，耳机回复 `5A 00 06 00 2B 58 02 01 00 0B 78`（成功），但会话内 `rx_imu` 始终为 0，从未收到 `2B 59` 帧；仅见周期 `0x25`（13 字节）与 `0xAC` 大帧（约 148 字节）。AAM16 的 `wy.b.j1/k1`、`m00.b` 与模块协议一致，怀疑 FreeClip 2 的 IMU 上报还依赖 L2HC 3.0/4.0 或未捕获的华为侧 feature 握手，需同款耳机在华为手机上的完整抓包或低码率 L2HC 3.0 验证。
 - 当前 APK sha256：`44b550dd2a0fa7e35e6b5cdf5600e0016cb9f20ece85f65ebe3f00402dacb21b`。
 

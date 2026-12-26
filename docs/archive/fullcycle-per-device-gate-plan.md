@@ -100,10 +100,10 @@ private static final Map<String, Integer> sCodecByAddress = new ConcurrentHashMa
 
 ## 8. 实现偏差修正：槽空回退全局（2026-12-14 09:34）
 
-**背景**：本方案落地后双设备实测（`58:18:62:69:AC:B6` 第二台 + `C0:E5:79:96:5D:32` FreeClip），
+**背景**：本方案落地后双设备实测（`<redacted-mac>` 第二台 + `<redacted-mac>` FreeClip），
 稳态按地址隔离生效，但抓到一条暂态污染：
 ```
-09:30:47.066 codec=0x23000000 last=0x7f000000 addr=58:18:62:69:AC:B6
+09:30:47.066 codec=0x23000000 last=0x7f000000 addr=<redacted-mac>
 ```
 第二台地址槽尚未被本机 AVAILABLE 写入 → `perDevice==null` → 实现里的
 `if (perDevice != null) last = perDevice;` 保留了 `int last = sLastA2dpCodec` 初值

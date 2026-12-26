@@ -29,6 +29,16 @@ keystore.properties
 # 现场抓包与日志快照（体积大，且每台设备都不一样）
 /work/
 
+# 抓包、凭据与本地私密资料（禁止入库）
+*.btsnoop
+*.pcap
+*.pcapng
+*.snoop
+*.pem
+*.key
+*.p12
+/docs/private/
+
 # Local scratch, build caches and agent notes (never version-controlled)
 /.cache/
 /.gradle-home/

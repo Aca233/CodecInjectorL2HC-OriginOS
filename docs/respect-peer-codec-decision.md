@@ -43,7 +43,7 @@
 
 ### 2.1 反编译铁证：framework 尊重协商结果，不按 priority 重选（2026-12-14 11:36）
 
-`G:/L2HC/work/.jadx_single/BtHelper.java` 反编译（真机 services.jar）：
+`<work>/.jadx_single/BtHelper.java` 反编译（真机 services.jar）：
 
 ```java
 // BtHelper.getCodec(device, profile=2)  行 731/738-739
@@ -167,7 +167,7 @@ if (BtHelperStub.getInstance().checkEncoderFormat(btCodecConfig)) {
 
 **用户反馈**：开 L2HC 开关、L2HC 有声时，从 96k→48k 切换 → 断连降级成物理重连 → 重播没声。这是真实回归，比 5.6 预测的严重。
 
-**现场日志铁证**（`/tmp/cur_log.txt`，设备 ed35afed `/tmp` 临时抓，未长期保存）：
+**现场日志铁证**（`/tmp/cur_log.txt`，设备 <device-serial> `/tmp` 临时抓，未长期保存）：
 
 ```
 12:10:06.363  player piid:167 deviceIds:[309]        ← 切换前蓝牙，有声
@@ -217,7 +217,7 @@ if (BtHelperStub.getInstance().checkEncoderFormat(btCodecConfig)) {
 
 ## 5.9 ★★ 决定性对比：48→96 成功 vs 96→48 失败，差异在 BTA_AV_START_EVT（2026-12-14 12:15 真机）
 
-**用户关键观察**：切回 96k「没有断联，声音还正常了」。同一台设备（addr `C0:E5:79:96:48:4E`）、同一套代码、连 `Ignore calling startSession()` 都同样走——但结局完全相反。这是天然的 A/B 对照，直接定位根因。
+**用户关键观察**：切回 96k「没有断联，声音还正常了」。同一台设备（addr `<redacted-mac>`）、同一套代码、连 `Ignore calling startSession()` 都同样走——但结局完全相反。这是天然的 A/B 对照，直接定位根因。
 
 **两次逐行对比**（`/tmp/cur2_log.txt` 失败 / `/tmp/cur3_log.txt` 成功）：
 

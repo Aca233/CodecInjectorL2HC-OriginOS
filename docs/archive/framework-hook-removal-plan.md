@@ -7,7 +7,7 @@
 
 ## 6. 真机回归结果（2026-12-14 13:17，✅ 4 项全 PASS）
 
-新 APK md5 `9318378e`（删 A2 + scope 缩到 5 项），刷入 `ed35afed` + 整机 reboot（boot 13:15:03）。采集 `/tmp/exp_remove_a2.log`。
+新 APK md5 `9318378e`（删 A2 + scope 缩到 5 项），刷入 `<device-serial>` + 整机 reboot（boot 13:15:03）。采集 `/tmp/exp_remove_a2.log`。
 
 | 回归项 | 结果 | 铁证 |
 |---|---|---|

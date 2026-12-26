@@ -92,10 +92,10 @@ constexpr bool kRouteFixSystemServer = false; // 抓手2
 ---
 
 ## 6. 环境备忘
-- Ubuntu 主机：`10.10.10.188` user `erhii`（有反编译成果，本次作补充）。
-- 本地反汇编：jadx（`G:/L2HC/work/tools/jadx-all.jar`）、dexdump（设备 `/apex/com.android.art/bin/dexdump`）。
-- 已反编译产物：`G:/CodecInjector/.cache/jadx_svc/sources/com/android/server/audio/`（services.jar）。
-- 蓝牙 so：`G:/L2HC/work/recon/libbluetooth_jni.so`（16M）、设备上 `/apex/com.android.bt/lib64/libbluetooth_jni.so`。
+- Ubuntu 主机：`<host-ip>` user `<user>`（有反编译成果，本次作补充）。
+- 本地反汇编：jadx（`<work>/tools/jadx-all.jar`）、dexdump（设备 `/apex/com.android.art/bin/dexdump`）。
+- 已反编译产物：`<project>/.cache/jadx_svc/sources/com/android/server/audio/`（services.jar）。
+- 蓝牙 so：`<work>/recon/libbluetooth_jni.so`（16M）、设备上 `/apex/com.android.bt/lib64/libbluetooth_jni.so`。
 
 **未获装机确认前不改设备状态。**
 

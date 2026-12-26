@@ -1,6 +1,6 @@
 # space 分支 HVS 重构计划（极昼D）
 
-> 范围：`G:\DB\CodecInjector` 的 `space` 分支相对 `main` 的全部改动（29 files, +7105 / -19）。
+> 范围：`<workspace>/CodecInjector` 的 `space` 分支相对 `main` 的全部改动（29 files, +7105 / -19）。
 > 目标：清理排障期遗留代码，按职责整合分散实现，尽量贴近上游 `SscFeature` / `BudsSettingsBridge` 的组织方式，同时消除 HVS 对蓝牙主线程、音频线程和 SmartAudio 进程的额外开销。
 > 本文件只描述计划，不改变当前已真机验证的行为。
 >

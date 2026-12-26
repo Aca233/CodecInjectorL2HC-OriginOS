@@ -3,8 +3,8 @@
 //
 // 每一对「耳机请求 -> 手机应答」都取自真实抓包（下列常量是从 btsnoop 里
 // 逐字节导出的，不��手抄）：
-//   华为真机  G:/L2HC/work/logs/huawei/bt_log/btsnoop_hci_20261108_191615.log
-//   老项目    G:/L2HC/work/logs/xiaomi/btsnoop_fe35.log
+//   华为真机  <work>/logs/huawei/bt_log/btsnoop_hci_20261108_191615.log
+//   老项目    <work>/logs/xiaomi/btsnoop_fe35.log
 // 规则与真机有分歧的地方一律以真机为准 —— 耳机是按真机的行为写的。
 #include <cassert>
 #include <cstdint>

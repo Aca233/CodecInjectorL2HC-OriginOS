@@ -1,8 +1,8 @@
 # 耳机 L2HC 开关与坏路径因果重判（2026-12-14 真机对照实验）
 
 > 状态：**分析文档，待过目；不改产品代码、不改门控、不动 A2 机制。**
-> 分支 `fix` @ `e2fe44c`。实验设备 ed35afed / 小米 17 Pro Max / Android 17 / HyperOS 4。
-> 耳机 FreeClip 2（重置后地址变为 `C0:E5:79:96:48:4E`，原 `5D:32`）。
+> 分支 `fix` @ `e2fe44c`。实验设备 <device-serial> / 小米 17 Pro Max / Android 17 / HyperOS 4。
+> 耳机 FreeClip 2（重置后地址变为 `<redacted-mac>`，原 `5D:32`）。
 > 原始日志 `.cache/exp_switch_off_20261214.log`（112MB）、上一批 `.cache/earbud_reset_20261214.log`（33MB）；
 > 分析脚本 `.cache/connect_events.py`（可重跑）。
 

@@ -3,8 +3,8 @@
 //
 // 每一条规则都对应华为手机上的一个组合器（P50 Pocket 的
 // hwHiechoProcessParseData、P60 的 Comb 类），线上抓包逐条核对过：
-//   G:/L2HC/work/logs/huawei/bt_log/btsnoop_hci_20261108_191615.log —— 华为真机
-//   G:/L2HC/work/logs/xiaomi/btsnoop_fe35.log   —— 老项目在小米上跑通的那次会话
+//   <work>/logs/huawei/bt_log/btsnoop_hci_20261108_191615.log —— 华为真机
+//   <work>/logs/xiaomi/btsnoop_fe35.log   —— 老项目在小米上跑通的那次会话
 //
 // 规则与真机有分歧的地方，一律以华为真机为准：耳机是按真机的行为写的。
 #ifndef L2HC_L2C_ECHO_RSP_H

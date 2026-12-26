@@ -11,7 +11,7 @@
 ## 0. 一句话现状（2026-12-14，以此为准）
 
 项目是给小米 HyperOS 4 蓝牙栈注入 **L2HC（vendor codec `0x4c37`，vendor_id `0x27d`）** 的 LSPosed 模块。
-设备 `ed35afed` / 小米 17 Pro Max (2509FPN0BC) / Android 17 (API 37)。三 codec 共存：SSC(18) + AAC-ELD(17) + L2HC(16)，从 baseline 就注册（`app/src/main/cpp/codecs.cpp:9-13`）。
+设备 `<device-serial>` / 小米 17 Pro Max (2509FPN0BC) / Android 17 (API 37)。三 codec 共存：SSC(18) + AAC-ELD(17) + L2HC(16)，从 baseline 就注册（`app/src/main/cpp/codecs.cpp:9-13`）。
 
 **核心 bug 已有有效修复（A2 full cycle，见 §8.5）**：断连重连首次 `SET_CONFIG` 落 AAC → 切 L2HC 撞 MIUI
 `Ignore calling startSession()` → datapath 不启 → 扬声器。A2 用 L2HC 重建 output/patch 已闭环（真机耳朵+`deviceIds` 蓝牙+`STARTED`）。
@@ -21,7 +21,7 @@
 - **第二轮（commit `e2fe44c`）**：fullCycle 门控按设备地址收窄——`sCodecByAddress` Map 取代全局单例，槽空 last=0 不放行（堵串台后门）。开关 `kPerDeviceCodecGate`。方案 `docs/fullcycle-per-device-gate-plan.md`，分析见 `docs/a2-{fullcycle-impact-analysis,fullcycle-lighter-alternatives,dp-soft-reconnect}-analysis.md` 等 6 份。
 - 分支 `fix` @ `e2fe44c`，**已推 `origin/fix`**（fork `LostMyMind/CodecInjectorL2HC`，SSH），工作区干净，**未合 main**。
 - 设备上 APK = 这两轮的代码（md5 `8b98450c...`），已 reboot 生效、双设备验证通过。
-- **实测耳机**：FreeClip 2 `C0:E5:79:96:5D:32`（L2HC `0x7f000000`）+ WH-1000XM6 `58:18:62:69:AC:B6`（LDAC `0x23000000`），两台 A2DP 可同时在线。
+- **实测耳机**：FreeClip 2 `<redacted-mac>`（L2HC `0x7f000000`）+ WH-1000XM6 `<redacted-mac>`（LDAC `0x23000000`），两台 A2DP 可同时在线。
 
 **2026-12-14 13:10 第三轮（本机未提交，代码改动见工作区）**：
 - **删除 A2 + 缩 system scope**：删 `OutputRebuildProbe`/`SystemServerDexKit`/`onSystemServerStarting`，`scope.list` 删 `system`。理由：第一轮停强切后 codec 身份恒 L2HC→L2HC，A2 门控 `last==AAC` 零命中＝死代码；采样率 bug 已定位为实验自伤并回退（`kSessionRestartOn=true`，48↔96 三轮真机 PASS）。方案 `docs/framework-hook-removal-plan.md`，详见 `docs/respect-peer-codec-decision.md` §5.19。
@@ -46,30 +46,30 @@
 
 | 项 | 值 / 说明 |
 |---|---|
-| 项目路径 | `G:/CodecInjector`；参考老项目 `G:/L2HC`（`l2hc-android17`、`l2hc-mbb`），工具 `G:/L2HC/work/tools` |
-| JDK | **21**：`G:/L2HC/work/tools/jdk-21.0.13.1+2`（12-14 实测可用，`bin/java` 存在）。⚠️ 旧记录里的 `jdk21/jdk-21.0.13.1+2` 是错的——`jdk21/` 是空壳、无 `bin/java`，12-14 踩过坑。AGP 要求 ≥21，只有 17 会触发 toolchain 自动下载 → GitHub 超时 |
-| Gradle | **9.9.2**：`G:/L2HC/work/tools/gradle-9.9.2-extract/gradle-9.9.2/bin/gradle`；wrapper 不可用（缓存 dist hash 不符，会重新下载超时） |
+| 项目路径 | `<project>`；参考老项目 `<tools-root>`（`l2hc-android17`、`l2hc-mbb`），工具 `<work>/tools` |
+| JDK | **21**：`<work>/tools/jdk-21.0.13.1+2`（12-14 实测可用，`bin/java` 存在）。⚠️ 旧记录里的 `jdk21/jdk-21.0.13.1+2` 是错的——`jdk21/` 是空壳、无 `bin/java`，12-14 踩过坑。AGP 要求 ≥21，只有 17 会触发 toolchain 自动下载 → GitHub 超时 |
+| Gradle | **9.9.2**：`<work>/tools/gradle-9.9.2-extract/gradle-9.9.2/bin/gradle`；wrapper 不可用（缓存 dist hash 不符，会重新下载超时） |
 | 代理 / 编译入口 | 端口**每次可能变**，绝不写死。两条路都实测可用（12-14）：<br>① `build-g.sh`：从 `$HTTP_PROXY` 动态解析端口、覆盖生成 `.cache/proxy-init-build-g.gradle`，缓存/JVM tmp 全落 G 盘；<br>② 直接 `gradle -I work/gradle-proxy.init.gradle`（12-14 两轮编译用的就是这条，脚本也动态取 `$HTTPS_PROXY`）。<br>两脚本均在位；旧 `.cache/proxy-init-current.gradle`（写死端口）作废勿用 |
-| NDK/CMake | NDK `30.0.16138531`、CMake `4.1.2`、SDK platform 37（`G:/L2HC/work/tools/android-sdk`） |
-| 设备 | `ed35afed` / 小米 17 Pro Max (2509FPN0BC) / Android 17 (API 37) / HyperOS 4。实测耳机：FreeClip 2 `C0:E5:79:96:5D:32`（L2HC `0x7f000000`）+ WH-1000XM6 `58:18:62:69:AC:B6`（LDAC `0x23000000`），可两台 A2DP 同时在线。**换设备后重核序列号、LSPosed 作用域（勾 `com.android.bluetooth` / `com.xiaomi.bluetooth` + `system`）、蓝牙地址** |
+| NDK/CMake | NDK `30.0.16138531`、CMake `4.1.2`、SDK platform 37（`<work>/tools/android-sdk`） |
+| 设备 | `<device-serial>` / 小米 17 Pro Max (2509FPN0BC) / Android 17 (API 37) / HyperOS 4。实测耳机：FreeClip 2 `<redacted-mac>`（L2HC `0x7f000000`）+ WH-1000XM6 `<redacted-mac>`（LDAC `0x23000000`），可两台 A2DP 同时在线。**换设备后重核序列号、LSPosed 作用域（勾 `com.android.bluetooth` / `com.xiaomi.bluetooth` + `system`）、蓝牙地址** |
 | Git Bash 坑 | `adb push`/`adb shell` 绝对路径要 `export MSYS_NO_PATHCONV=1` + `cygpath -w`；远端路径用 `//data/local/tmp/xxx`；**拉二进制必须 `adb exec-out cat`**，用 shell `>` 重定向会被 CRLF 破坏 |
 | 模块包名 | `io.github.wxxsfxyzm.codecinjector`（LSPosed 作用域勾 `com.android.bluetooth` / `com.xiaomi.bluetooth`） |
 | host 测试 | 无 host clang++，`scripts/host-tests.sh` 跑不了；夹具修复不影响 APK（test 不进 CMake 目标） |
-| **本机临时目录** | 系统 `TEMP/TMP` = `C:\Users\Polar\AppData\Local\Temp`（**不改全局**）。Gradle 侧通过 `build-g.sh` 把 JVM tmpdir / 缓存全部重定向到 G 盘，见下 |
+| **本机临时目录** | 系统 `TEMP/TMP` = `<temp>`（**不改全局**）。Gradle 侧通过 `build-g.sh` 把 JVM tmpdir / 缓存全部重定向到 G 盘，见下 |
 
 **编译命令（唯一入口：`build-g.sh`，已干跑验证）**：
 ```bash
 # 常规构建（默认 task = :app:assembleDebug）
-bash G:/CodecInjector/build-g.sh
+bash <project>/build-g.sh
 # 指定 task
-bash G:/CodecInjector/build-g.sh :app:assembleDebug
+bash <project>/build-g.sh :app:assembleDebug
 # 只核对解析出的路径/端口、不编译
-BUILD_G_DRY_RUN=1 bash G:/CodecInjector/build-g.sh
+BUILD_G_DRY_RUN=1 bash <project>/build-g.sh
 # 产物 app/build/outputs/apk/debug/app-debug.apk
 ```
 脚本做的事（全部**进程级**，不动系统全局）：
-1. `GRADLE_USER_HOME=G:/CodecInjector/.gradle-home` → caches/daemon/native 全落 G 盘，不再写 `~/.gradle`；
-2. `-Dorg.gradle.jvmargs=... -Djava.io.tmpdir=G:/CodecInjector/.cache/tmp` → Gradle/JVM 临时文件落 G 盘；
+1. `GRADLE_USER_HOME=<project>/.gradle-home` → caches/daemon/native 全落 G 盘，不再写 `~/.gradle`；
+2. `-Dorg.gradle.jvmargs=... -Djava.io.tmpdir=<project>/.cache/tmp` → Gradle/JVM 临时文件落 G 盘；
 3. 从 `$HTTP_PROXY` 动态解析端口 → 覆盖生成 `.cache/proxy-init-build-g.gradle`，不写死端口；
 4. 强制 `--no-daemon` → 避免旧 daemon 持有旧 `GRADLE_USER_HOME`/jvmargs 导致改动不生效。
 
@@ -124,8 +124,8 @@ ACL 建链
 
 **关键协议事实**：
 - Echo1/Hiecho：SDP service `0xFE35`，AVDTP 层 msgid 35（SID 9）、`echo_rx_req`、proactive Echo1、`echo_cap_acked`。
-- 老项目 `G:/L2HC/l2hc-android17/src/bt/hiecho.c`：连接期 Echo1 设 `negAudioCap=1`；其 conf `advertise_l2hc=0`，native 不做配对期宣告。
-- B3/MBB 帧 `37 01 01`（`HUAWEI_B3_L2HC_HEX`）：能力宣告，老项目 `G:/L2HC/l2hc-mbb/.../MbbCore.java` 有定义但**零调用点**，未验证可写耳机档案。这是"能力持久化"路线的潜在抓手。
+- 老项目 `<tools-root>/l2hc-android17/src/bt/hiecho.c`：连接期 Echo1 设 `negAudioCap=1`；其 conf `advertise_l2hc=0`，native 不做配对期宣告。
+- B3/MBB 帧 `37 01 01`（`HUAWEI_B3_L2HC_HEX`）：能力宣告，老项目 `<tools-root>/l2hc-mbb/.../MbbCore.java` 有定义但**零调用点**，未验证可写耳机档案。这是"能力持久化"路线的潜在抓手。
 - AVDTP 事件码（已按 AOSP+真机校正）：`0x10=AVDT_CONNECT_IND_EVT`（建链）、`0x11=AVDT_DISCONNECT_IND_EVT`（断连）；**`0x16` 不是断连**（早期误判已纠正）。
 - btsnoop 方向判定：**HCI flag=0 是 host→ctrl（机→耳），flag=1 是 ctrl→host（耳→机）**。不要靠 CID 猜方向（BR/EDR L2CAP 面向连接模式，CID 动态、无 PSM，信令负载直接从 AVDTP 头开始，按 PSM 过滤会一条都找不到）。
 
@@ -150,7 +150,7 @@ ACL 建链
 - 故障会话有**两条 AVDTP 连接**，耳机侧那条先发 AAC，手机侧后发 L2HC（字节铁证见 §5.4）。冷启动健康会话只有手机侧一条 L2HC 连接。
 
 ### 5.3 华为基准（§21）—— 证明"首次即 L2HC"是可能的
-华为抓包 `G:/L2HC/work/logs/huawei/bt_log/btsnoop_hci_*.log`，地址 c0:e5:00:00:00:32：
+华为抓包 `<work>/logs/huawei/bt_log/btsnoop_hci_*.log`，地址 <redacted-mac>：
 ```
 01:41:30.435  Hiecho 握手（手机主动）           ← 在 discover 之前
 01:41:31.239  AVDTP DISCOVER CMD
@@ -204,7 +204,7 @@ raw = 64 24 01 00 07 0c 00 ff 7d 02 00 00 37 4c 02 04 01 60
 
 ### 5.7 反汇编方法（可复用）
 - 真机 so 已拉到本地 `.cache/libbluetooth_jni_device2.so`（16.37MB，段名被抹）。符号地址从旧 so
-  `G:/L2HC/_reverse/libbluetooth_jni.so` 的 `.gnu_debugdata`（xz→ELF symtab，24815 符号）取。
+  `<tools-root>/_reverse/libbluetooth_jni.so` 的 `.gnu_debugdata`（xz→ELF symtab，24815 符号）取。
 - `core/src/main/cpp/elf_symbols.cpp:141` 支持解压 `.gnu_debugdata`，运行时按 mangled name 解析；**旧地址只用于理解逻辑，不可硬编码到代码**（真机版本不同）。
 - 内部符号不在明文 dynstr 也能 hook（B 实验的 `bta_av_ci_setconfig` 成功证明）。hook 后先看 `*_installed` 日志确认装上，没装上就如实报告。
 
@@ -224,11 +224,11 @@ raw = 64 24 01 00 07 0c 00 ff 7d 02 00 00 37 4c 02 04 01 60
 | `.cache/libbluetooth_jni_device2.so` / `.cache/old_debugdata.elf` | 真机蓝牙 so、旧 so 解压出的符号 ELF（反汇编用） |
 | `build-g.sh` | **唯一编译入口**：缓存/JVM tmp/代理全部钉在 G 盘，端口动态取、可 `BUILD_G_DRY_RUN=1` 干跑核对 |
 | `.cache/proxy-init-build-g.gradle` | `build-g.sh` 运行时按 `$HTTP_PROXY` 覆盖生成，**勿手改** |
-| ~~`G:/L2HC/work/tools/btsnoop/avdtp_caps.py`~~ | **已失效**：`tools/btsnoop/` 目录不存在、`avdtp_caps.py` 找不到（20:00 实测）。GET_CAP/SET_CFG codec 内容解析需另找或重写；`_audit3/avdtp_sep.py`、`avdtp_full.py` 仍在 |
+| ~~`<work>/tools/btsnoop/avdtp_caps.py`~~ | **已失效**：`tools/btsnoop/` 目录不存在、`avdtp_caps.py` 找不到（20:00 实测）。GET_CAP/SET_CFG codec 内容解析需另找或重写；`_audit3/avdtp_sep.py`、`avdtp_full.py` 仍在 |
 | ~~`.cache/proxy-init-current.gradle`~~ | **已作废**（端口写死 49174），勿用，改用 `build-g.sh` 生成的版本 |
-| `G:/L2HC/work/_audit3/avdtp_*.py`、`avdtp_full.py`、`avdtp_sep.py` | AVDTP/btsnoop 解析工具（实测存在） |
+| `<work>/_audit3/avdtp_*.py`、`avdtp_full.py`、`avdtp_sep.py` | AVDTP/btsnoop 解析工具（实测存在） |
 
-**APK 备份**：`G:/L2HC/work/logs/device_backup/`
+**APK 备份**：`<work>/logs/device_backup/`
 | 文件 | 版本 |
 |---|---|
 | `codecinjector_main_cc06385_20261211.apk` | 干净 main（MD5 `cbc9650b…`），本地编译 |
@@ -268,7 +268,7 @@ adb -s <序列号> logcat -d -v threadtime -s CodecInjector:W | tail -n 80      
 adb -s <序列号> shell 'dumpsys bluetooth_manager' | grep -iE "mCodecConfig:|Current Codec|ACTIVE"
 adb -s <序列号> shell 'dumpsys media.audio_flinger' | grep -iE "A2DP|speaker|deviceIds"  # 实际路由
 ```
-**btsnoop**：小米路径 `/data/misc/bluetooth/logs/btsnoop_hci_*.log`；拉出后用 `G:/L2HC/work/_audit3/avdtp_sep.py` 等解析。方向看 HCI flag（见 §4）。
+**btsnoop**：小米路径 `/data/misc/bluetooth/logs/btsnoop_hci_*.log`；拉出后用 `<work>/_audit3/avdtp_sep.py` 等解析。方向看 HCI flag（见 §4）。
 **确认手机 APK 版本**：`pm path` 取路径 → `adb exec-out cat <path>/base.apk | md5sum` 与本地产物比对。
 
 ---
@@ -276,7 +276,7 @@ adb -s <序列号> shell 'dumpsys media.audio_flinger' | grep -iE "A2DP|speaker|
 ## 8. 恢复可用状态（把 main 干净包推回去）
 
 ```bash
-adb -s <序列号> install -r "G:/L2HC/work/logs/device_backup/codecinjector_main_cc06385_20261211.apk"
+adb -s <序列号> install -r "<work>/logs/device_backup/codecinjector_main_cc06385_20261211.apk"
 adb -s <序列号> logcat -c
 adb -s <序列号> shell 'svc bluetooth disable'; sleep 3
 adb -s <序列号> shell 'svc bluetooth enable';  sleep 9
@@ -331,7 +331,7 @@ main 包冷启动 L2HC 有声（用户实听确认），作为"可用状态"比 
 
 ### 10.4 换设备后接手 SOP
 1. `adb devices -l` 核对序列号；LSPosed 作用域勾 `com.android.bluetooth`/`com.xiaomi.bluetooth` + `system`（A2 注入 system_server）。
-2. 编译：`JAVA_HOME=G:/L2HC/work/tools/jdk-21.0.13.1+2 bash G:/CodecInjector/build-g.sh`（或 `gradle -I work/gradle-proxy.init.gradle`，二选一，代理端口动态取）。
+2. 编译：`JAVA_HOME=<work>/tools/jdk-21.0.13.1+2 bash <project>/build-g.sh`（或 `gradle -I work/gradle-proxy.init.gradle`，二选一，代理端口动态取）。
 3. 装机：`adb install -r`；**改了 Java（OutputRebuildProbe）必须整机 reboot**，只改 native 则重启蓝牙进程即可。
 4. 抓模块日志：`adb logcat -d -v threadtime -s CodecInjector:W`；门控核对 `codec_fallback` 的 `codec=/last=/addr=`。
 5. 判据只认：用户耳朵 + `dumpsys audio` 的 player `deviceIds`（非 `[3]`）+ `state:STARTED`；栈/HAL/Q6 日志单独不算成功。

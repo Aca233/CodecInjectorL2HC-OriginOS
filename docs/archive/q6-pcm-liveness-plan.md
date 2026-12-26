@@ -23,7 +23,7 @@ Q6（codec-switch-fix-plan.md §5）：
 
 | # | 事实 | 证据 |
 |---|---|---|
-| 1 | 设备在线，装的包 = 本地诊断版 | `adb devices` → `ed35afed device`；设备 base.apk md5 `66b7c46f6eed501fd1e162657c53b666`，本地 `app-debug.apk` md5 完全相同 |
+| 1 | 设备在线，装的包 = 本地诊断版 | `adb devices` → `<device-serial> device`；设备 base.apk md5 `66b7c46f6eed501fd1e162657c53b666`，本地 `app-debug.apk` md5 完全相同 |
 | 2 | HAL 进程 pid 仍是 25077 | `adb shell pidof audiohalservice.qti` → `25077` |
 | 3 | logcat buffer 仅 2 MiB | `adb logcat -g` → main/system 各 2 MiB；**必须边跑边抓到文件**，不能事后翻 buffer |
 | 4 | 广播入口仍在 | `PortRuntime.java:28,104` 注册 `SELECT_CODEC`，action = `io.github.wxxsfxyzm.codecinjector.action.SELECT_CODEC` |
@@ -78,20 +78,20 @@ PCM overflow 只有在「流真的在跑」时才有意义。若输出已回落 
 
 ```sh
 # 任务 A：全量抓取（蓝牙栈日志 tag 不固定，全量最保险）
-adb -s ed35afed logcat -v threadtime \
-  > G:/CodecInjector/.cache/q6_stack_log.txt
+adb -s <device-serial> logcat -v threadtime \
+  > <project>/.cache/q6_stack_log.txt
 
 # 任务 B：HAL 进程全量（pid 25077，用于 Data 0/2880 overflow）
-adb -s ed35afed logcat -v threadtime --pid=25077 \
-  > G:/CodecInjector/.cache/q6_hal_log.txt
+adb -s <device-serial> logcat -v threadtime --pid=25077 \
+  > <project>/.cache/q6_hal_log.txt
 ```
 
 ### 5.3 清缓冲 + 重启蓝牙
 
 ```sh
-adb -s ed35afed logcat -c
-adb -s ed35afed shell cmd bluetooth_manager disable
-adb -s ed35afed shell cmd bluetooth_manager enable
+adb -s <device-serial> logcat -c
+adb -s <device-serial> shell cmd bluetooth_manager disable
+adb -s <device-serial> shell cmd bluetooth_manager enable
 ```
 
 重启后重新取 HAL pid（可能变），若与 25077 不同，重起任务 B。
@@ -105,10 +105,10 @@ adb -s ed35afed shell cmd bluetooth_manager enable
 ### 5.5 触发切换
 
 ```sh
-adb -s ed35afed shell am broadcast -p com.android.bluetooth \
+adb -s <device-serial> shell am broadcast -p com.android.bluetooth \
   -a io.github.wxxsfxyzm.codecinjector.action.SELECT_CODEC --ei index 1
 # 等 3-5 秒，确认 AAC 稳定
-adb -s ed35afed shell am broadcast -p com.android.bluetooth \
+adb -s <device-serial> shell am broadcast -p com.android.bluetooth \
   -a io.github.wxxsfxyzm.codecinjector.action.SELECT_CODEC --ei index 16
 ```
 
@@ -119,12 +119,12 @@ adb -s ed35afed shell am broadcast -p com.android.bluetooth \
 ```sh
 # 守卫 G1-G3
 grep -E 'session_restart|bta_av_start_ok|BTA_AV_START_EVT|state=Started|write_req' \
-  G:/CodecInjector/.cache/q6_stack_log.txt | head -80
+  <project>/.cache/q6_stack_log.txt | head -80
 # 观测 O
 grep -E 'Data 0/2880 overflow|ReadAudioData want=2880 got=0|ReportAudioConfigChanged' \
-  G:/CodecInjector/.cache/q6_hal_log.txt G:/CodecInjector/.cache/q6_stack_log.txt | head -80
+  <project>/.cache/q6_hal_log.txt <project>/.cache/q6_stack_log.txt | head -80
 # 守卫 G4
-adb -s ed35afed dumpsys audio | grep -i -A2 'active device\|AUDIO_DEVICE_OUT'
+adb -s <device-serial> dumpsys audio | grep -i -A2 'active device\|AUDIO_DEVICE_OUT'
 ```
 
 ---
@@ -155,10 +155,10 @@ adb -s ed35afed dumpsys audio | grep -i -A2 'active device\|AUDIO_DEVICE_OUT'
 > 用户现场指令：**不重启蓝牙**，直接发重建语句。已遵守——全程未 disable/enable 蓝牙。
 
 ### 8.1 执行前置
-- 设备 `ed35afed`，包 md5 `66b7c46f…` = 本地诊断版，未换包、未设 prop。
+- 设备 `<device-serial>`，包 md5 `66b7c46f…` = 本地诊断版，未换包、未设 prop。
 - 实时状态：A2DP active 设备 `5D:32` 在连，`Current Codec: L2HC`，但用户报告「连接还是炸的」（codec 显示对、没声）——即坏路径终点。
 - 网易云音乐 `state=PLAYING`，AudioTrack 96000Hz `state:started`（与 L2HC 96k 匹配）→ 有 PCM 源。
-- HAL pid `25077`；抓取 `G:/CodecInjector/.cache/q6_stack_log.txt`（全量，实时写）。
+- HAL pid `25077`；抓取 `<project>/.cache/q6_stack_log.txt`（全量，实时写）。
 
 ### 8.2 触发
 ```

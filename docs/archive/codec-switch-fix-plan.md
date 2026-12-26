@@ -2,8 +2,8 @@
 
 > 状态：**方案已定型，代码未实施**。  
 > 分支 `fix` @ `20f89ac` + 未提交的 `core/src/main/cpp/stack.cpp` 改动。  
-> 设备：小米 17 Pro Max（2509FPN0BC / Android 17 / HyperOS 4），`ed35afed`。  
-> 耳机：HUAWEI FreeClip 2（`C0:E5:79:96:5D:32`）。
+> 设备：小米 17 Pro Max（2509FPN0BC / Android 17 / HyperOS 4），`<device-serial>`。  
+> 耳机：HUAWEI FreeClip 2（`<redacted-mac>`）。
 
 ---
 
@@ -178,7 +178,7 @@ AOSP 在这个位置调的是 `btif_a2dp_source_start_session()`，它自带完�
 
 > 这一节是 2026-12-11 11:2x 复审补上的。**它推翻了 A 方案的「手工 end+start」形态。**
 
-**实测事实（设备 ed35afed）：**
+**实测事实（设备 <device-serial>）：**
 
 | 事实                                                         | 证据                                                                                                                                                                                                         |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -273,7 +273,7 @@ AOSP 在这个位置调的是 `btif_a2dp_source_start_session()`，它自带完�
 
 ### 4.9 ★ 华为固件对照：MIUI 私有分支的精确条件，以及「抄」的落点（2026-12-11 11:4x）
 
-> 本节全部来自对 `G:/L2HC/work/huawei_stack/libbluetooth.so`（华为 P50 Pocket）与
+> 本节全部来自对 `<work>/huawei_stack/libbluetooth.so`（华为 P50 Pocket）与
 > 本 ROM `libbluetooth_jni_9158bc9f.so` 的反汇编对比，**不是推测**。
 
 #### 4.9.1 华为栈没有 MIUI 那条私有分支
@@ -391,9 +391,9 @@ L2hcV2HiTwsAdjustBitrateForMultiFrame
 
 ### 4.10 ★★ 「L2HC 晚于 AAC」的真正原因（2026-12-11 11:5x，新旧抓包对比）
 
-> 素材：**新抓包**（12-11 夜，补了握手包）`G:/L2HC/work/logs/verify_20261211/`
+> 素材：**新抓包**（12-11 夜，补了握手包）`<work>/logs/verify_20261211/`
 > `btsnoop_hci_20261211_{000936,001223,001630}.log`；
-> **老抓包**（11-08 老项目）`G:/L2HC/work/logs/xiaomi/btsnoop_aac.log`、`snoop_*.log`。
+> **老抓包**（11-08 老项目）`<work>/logs/xiaomi/btsnoop_aac.log`、`snoop_*.log`。
 > 判据用**合法头严格匹配**（避免媒体负载造成的假阳性）：
 > `SET_CFG seid9 AAC = 50 03 24 08 01 00 07`、`SET_CFG seid25 L2HC = 50 03 64 24 01 00 07`、
 > `RECONFIG = 50 05 <seid> <svc_category>`。
@@ -520,12 +520,12 @@ adb shell setprop debug.codecinjector.restart <0..5>
 ### 6.1 编译与装机
 
 ```sh
-# JDK 21: G:/L2HC/work/tools/jdk-21.0.13.1+2
+# JDK 21: <work>/tools/jdk-21.0.13.1+2
 # Gradle 9.9.2 本地安装（wrapper 缓存损坏不可用）
-gradle -I G:/L2HC/work/tools/gradle-proxy.init.gradle :app:assembleDebug
-adb -s ed35afed install -r app/build/outputs/apk/debug/app-debug.apk
-adb -s ed35afed shell cmd bluetooth_manager disable && adb -s ed35afed shell cmd bluetooth_manager enable
-adb -s ed35afed shell setprop debug.codecinjector.restart 5
+gradle -I <work>/tools/gradle-proxy.init.gradle :app:assembleDebug
+adb -s <device-serial> install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s <device-serial> shell cmd bluetooth_manager disable && adb -s <device-serial> shell cmd bluetooth_manager enable
+adb -s <device-serial> shell setprop debug.codecinjector.restart 5
 ```
 
 
@@ -533,12 +533,12 @@ adb -s ed35afed shell setprop debug.codecinjector.restart 5
 
 ```sh
 # 清缓冲后重启蓝牙，按新 pid 过滤
-adb -s ed35afed logcat -c
-adb -s ed35afed shell cmd bluetooth_manager disable && adb -s ed35afed shell cmd bluetooth_manager enable
+adb -s <device-serial> logcat -c
+adb -s <device-serial> shell cmd bluetooth_manager disable && adb -s <device-serial> shell cmd bluetooth_manager enable
 # 切换 AAC → L2HC
-adb -s ed35afed shell am broadcast -p com.android.bluetooth \
+adb -s <device-serial> shell am broadcast -p com.android.bluetooth \
     -a io.github.wxxsfxyzm.codecinjector.action.SELECT_CODEC --ei index 1
-adb -s ed35afed shell am broadcast -p com.android.bluetooth \
+adb -s <device-serial> shell am broadcast -p com.android.bluetooth \
     -a io.github.wxxsfxyzm.codecinjector.action.SELECT_CODEC --ei index 16
 ```
 

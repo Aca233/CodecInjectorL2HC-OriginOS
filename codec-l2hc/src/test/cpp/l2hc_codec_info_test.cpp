@@ -1,6 +1,6 @@
 // 作者：LostMyMind
 // L2HC codec 信息元素的主机测试。参考字节抓自
-// FreeClip 2 的 SEP / SET_CONFIGURATION（G:/L2HC/work/recon/*.md）。
+// FreeClip 2 的 SEP / SET_CONFIGURATION（<work>/recon/*.md）。
 
 #include "l2hc_codec_info.h"
 

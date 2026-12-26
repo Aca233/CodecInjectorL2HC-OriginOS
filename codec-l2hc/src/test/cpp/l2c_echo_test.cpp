@@ -1,6 +1,6 @@
 // 作者：LostMyMind
 // Hiecho/Echo1 线上数据的主机测试。这里所有字节都来自 P60
-// Pro 的序列化器和 FreeClip 2 抓包（见 G:/L2HC/work/recon/ECHO1-SDP.md）；
+// Pro 的序列化器和 FreeClip 2 抓包（见 <work>/recon/ECHO1-SDP.md）；
 // 目的是钉住那些容易搞错的字节顺序。
 
 #include "l2c_echo_protocol.h"

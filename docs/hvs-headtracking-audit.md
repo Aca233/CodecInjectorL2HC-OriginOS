@@ -1,7 +1,7 @@
 # HVS 头部追踪：与华为 AAM16 / ODM 6.3 的全量差异复核（极昼D）
 
 日期：2026-12-23
-范围：离线对照 AudioAccessoryManager 16（`G:\DB\huawei-spatial-audio\tmp\aam16_jadx\sources`）与 HVS 包装/核心（`decomp_hvsproc`、`decomp_hvsalgo`），检查本模块三条链路：SmartAudio Java 桥接、蓝牙进程 MBB SPP、HID `2B59` hook。
+范围：离线对照 AudioAccessoryManager 16（`<workspace>/huawei-spatial-audio\tmp\aam16_jadx\sources`）与 HVS 包装/核心（`decomp_hvsproc`、`decomp_hvsalgo`），检查本模块三条链路：SmartAudio Java 桥接、蓝牙进程 MBB SPP、HID `2B59` hook。
 
 ## 本轮已对齐并修复
 

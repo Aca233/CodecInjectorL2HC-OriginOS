@@ -8,12 +8,12 @@
 
 | 项目 | 值 |
 |---|---|
-| 工作副本 | `G:\DB\CodecInjector`，分支 `space` |
+| 工作副本 | `<workspace>/CodecInjector`，分支 `space` |
 | 手机 | Xiaomi 17 Pro Max（HyperOS 4 / Android 17，构建 4.0.8.0.XPBCNXM） |
-| ADB 目标 | `ed35afed` |
-| 耳机 | FreeClip 2 典藏版，MAC `C0:E5:79:96:48:4E`，固件 `HarmonyOS 7.0.0.536(F003H003C01)` |
-| APK 路径 | `G:\DB\CodecInjector\app\build\outputs\apk\debug\app-debug.apk` |
-| ADB | `G:\L2HC\work\tools\android-sdk\platform-tools\adb.exe` |
+| ADB 目标 | `<device-serial>` |
+| 耳机 | FreeClip 2 典藏版，MAC `<redacted-mac>`，固件 `HarmonyOS 7.0.0.536(F003H003C01)` |
+| APK 路径 | `<project>/app\build\outputs\apk\debug\app-debug.apk` |
+| ADB | `<work>/tools\android-sdk\platform-tools\adb.exe` |
 | 日志标签 | `CodecInjector`（蓝牙与 SmartAudio 进程） |
 | 调试广播 | `io.github.wxxsfxyzm.codecinjector.action.HVS_*`（需 DUMP 权限） |
 
@@ -21,7 +21,7 @@
 
 1. 不主动发送媒体键（`input keyevent 126/127` 等），避免意外外放或打断当前播放；需要播放/暂停时由用户手动操作。
 2. 不无故重启蓝牙；只有用例明确要求“重启蓝牙”时，才执行强停 `com.android.bluetooth`。
-3. 测试期间不要修改非项目文件；抓取日志/截图统一放到 `G:\DB\CodecInjector\.cache\test-runs\` 或 `G:/DB/` 下。
+3. 测试期间不要修改非项目文件；抓取日志/截图统一放到 `<project>/.cache\test-runs\` 或 `<workspace>/` 下。
 4. 区分“链路状态正常”和“佩戴听感正常”：不能只看 2B59 是否出现判断佩戴，也不能只看 UI 判断是否真的走 L2HC/48k。
 5. 修改采样率或开启 HVS 前先记录当前 L2HC 采样率/模式，测试结束后如需恢复则按用户要求处理。
 
@@ -30,12 +30,12 @@
 ### T0.1 静态与单测
 
 ```powershell
-$env:JAVA_HOME='G:\L2HC\work\tools\jdk-25.0.5.1+2'
-$env:GRADLE_USER_HOME='G:\DB\CodecInjector\.gradle-home'
-& 'G:\L2HC\work\tools\gradle-9.9.2-extract\gradle-9.9.2\bin\gradle.bat' `
-  -p 'G:\DB\CodecInjector' `
-  -I 'G:\DB\CodecInjector\.cache\proxy-init-build-g.gradle' `
-  '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8 -Djava.io.tmpdir=G:\DB\CodecInjector\.cache\tmp' `
+$env:JAVA_HOME='<work>/tools\jdk-25.0.5.1+2'
+$env:GRADLE_USER_HOME='<project>/.gradle-home'
+& '<work>/tools\gradle-9.9.2-extract\gradle-9.9.2\bin\gradle.bat' `
+  -p '<workspace>/CodecInjector' `
+  -I '<project>/.cache\proxy-init-build-g.gradle' `
+  '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8 -Djava.io.tmpdir=<project>/.cache\tmp' `
   :codec-l2hc:testDebugUnitTest :app:assembleDebug --no-daemon --quiet
 ```
 
@@ -46,11 +46,11 @@ $env:GRADLE_USER_HOME='G:\DB\CodecInjector\.gradle-home'
 ### T0.2 安装与重启作用域
 
 ```powershell
-$adb='G:\L2HC\work\tools\android-sdk\platform-tools\adb.exe'
-& $adb -s ed35afed push 'G:\DB\CodecInjector\app\build\outputs\apk\debug\app-debug.apk' /data/local/tmp/codecinjector-debug.apk
-& $adb -s ed35afed shell su -c 'pm install -r /data/local/tmp/codecinjector-debug.apk'
-& $adb -s ed35afed shell su -c 'am force-stop com.android.bluetooth'
-& $adb -s ed35afed shell su -c 'am force-stop com.huawei.smartaudio'
+$adb='<work>/tools\android-sdk\platform-tools\adb.exe'
+& $adb -s <device-serial> push '<project>/app\build\outputs\apk\debug\app-debug.apk' /data/local/tmp/codecinjector-debug.apk
+& $adb -s <device-serial> shell su -c 'pm install -r /data/local/tmp/codecinjector-debug.apk'
+& $adb -s <device-serial> shell su -c 'am force-stop com.android.bluetooth'
+& $adb -s <device-serial> shell su -c 'am force-stop com.huawei.smartaudio'
 ```
 
 通过标准：
@@ -151,13 +151,13 @@ HVS 测试结果：
 ## 7. 失败时采集
 
 ```powershell
-$adb='G:\L2HC\work\tools\android-sdk\platform-tools\adb.exe'
-$out='G:\DB\CodecInjector\.cache\test-runs\run1'
+$adb='<work>/tools\android-sdk\platform-tools\adb.exe'
+$out='<project>/.cache\test-runs\run1'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-& $adb -s ed35afed logcat -d -v threadtime -s CodecInjector > "$out\codecinjector.log"
-& $adb -s ed35afed logcat -d -v threadtime > "$out\full.log"
-& $adb -s ed35afed shell su -c 'dumpsys media.audio_policy' > "$out\audio_policy.txt"
-& $adb -s ed35afed shell su -c 'dumpsys bluetooth_manager' > "$out\bluetooth_manager.txt"
+& $adb -s <device-serial> logcat -d -v threadtime -s CodecInjector > "$out\codecinjector.log"
+& $adb -s <device-serial> logcat -d -v threadtime > "$out\full.log"
+& $adb -s <device-serial> shell su -c 'dumpsys media.audio_policy' > "$out\audio_policy.txt"
+& $adb -s <device-serial> shell su -c 'dumpsys bluetooth_manager' > "$out\bluetooth_manager.txt"
 ```
 
 如涉及链路时序，再抓 btsnoop；尽量在复现窗口前后记录时间戳，并保留 `stage=l2hc_auto_select` / `stage=hvs_control` / `stage=smart_audio*` 关键字上下文。

@@ -119,8 +119,8 @@ if (!lcb) {
 
 ## 7. 验证步骤
 
-1. **编译装机**：JDK21 + 本地 Gradle 9.9.2（`G:/L2HC/work/tools/gradle-9.9.2-extract/...`），  
-   `-I work/gradle-proxy.init.gradle :app:assembleDebug`，装到 `ed35afed`
+1. **编译装机**：JDK21 + 本地 Gradle 9.9.2（`<work>/tools/gradle-9.9.2-extract/...`），  
+   `-I work/gradle-proxy.init.gradle :app:assembleDebug`，装到 `<device-serial>`
 2. **确定性取证**：`adb logcat -c` → 反复 `svc bluetooth disable/enable`（10 次以上）
 3. **判据**：
    - 每次都出现 `echo_proactive`（或 `echo_proactive_late_ok`），**不再**只靠 `echo_rx_req` 被动路径
@@ -156,7 +156,7 @@ if (!lcb) {
 
 ### 编译/装机
 
-- `BUILD SUCCESSFUL`，装到 `ed35afed`。
+- `BUILD SUCCESSFUL`，装到 `<device-serial>`。
 - so 字符串校验：新增三条 `echo_proactive_retry_*` 均在；旧 hook 三条  
   （`reconfig_hook_installed` / `aidl_enabled_forced` / `reconfig_flag`）**全部不存在** → 干净版确认。
 
@@ -256,7 +256,7 @@ L2HC 真正成为 current（codec_cb，59.904，晚 154ms）
 
 ### 编译/装机
 
-- BUILD SUCCESSFUL，装到 ed35afed。
+- BUILD SUCCESSFUL，装到 <device-serial>。
 
 ### 验证困境（如实）
 
@@ -682,8 +682,8 @@ avdt_handle=2 label=3`，label=3 是对端的 label），err_code=0 表示本机
 用户拍板"先休整、换思路"，选择先查华为参考抓包，回答基石问题：
 **华为手机的首次 SET_CONFIG 是 AAC 再 reconfig，还是一次就 L2HC？**
 
-数据源：`G:/L2HC/work/logs/huawei/bt_log/btsnoop_hci_*.log`
-工具：`G:/L2HC/work/_audit3/avdtp_sep.py`、`avdtp_full.py`（地址 c0:e5:00:00:00:32）
+数据源：`<work>/logs/huawei/bt_log/btsnoop_hci_*.log`
+工具：`<work>/_audit3/avdtp_sep.py`、`avdtp_full.py`（地址 <redacted-mac>）
 
 ### 决定性时序（btsnoop_hci_20261210_223346，同一副耳机）
 ```
@@ -887,7 +887,7 @@ Discover→GetCap→我们选 L2HC。落点比 barrier 更靠前、更可控。
 - 设备滚动 btsnoop：`/data/misc/bluetooth/logs/btsnoop_hci_20261211_151425.log`
 - 用 `adb exec-out cat`（二进制安全，避免 Git Bash CRLF 破坏）拉到
   `.cache/exp_no_handshake/151425.bin`（incl 长度校验正常，linktype=1002 H4）
-- 解析器：`G:/L2HC/work/_audit3/avdtp_full.py`（地址 c0:e5:79:96:5d:32）
+- 解析器：`<work>/_audit3/avdtp_full.py`（地址 <redacted-mac>）
   + 自写 `.cache/exp_no_handshake/verify_dir.py`（用 HCI flag 原文判收发方向）
 - 注：这份滚动 btsnoop 覆盖多段会话，抓到的是**同类抢跑会话**（绝对 18:24:13 段），
   不是 15:16 那一秒；但行为模式与 logcat 判据（ConfigRsp 早于 DiscoverReq、AAC→reconfig）
@@ -1403,7 +1403,7 @@ L2HC「进 selectable」的链路是固定的：对端 GET_CAP 通告 L2HC SEP �
 ### 34.1 反汇编环境与方法
 
 - **符号来源**：真机 so `/apex/com.android.bt/lib64/libbluetooth_jni.so` 已拉到本地 `.cache/libbluetooth_jni_device2.so`（16.37 MB，MD5 与所有旧副本都不同）。真机 so 段名被抹掉，`strings` 扫不到内部符号。
-- **解析路径**：符号地址从旧 so `G:/L2HC/_reverse/libbluetooth_jni.so` 的 `.gnu_debugdata`（xz 解压→ELF symtab，24815 符号）拿到；mangled name 是稳定的，运行时按名解析即可。`elf_symbols.cpp:141` 已支持解压 `.gnu_debugdata`，B 实验证明真机上内部符号（`bta_av_ci_setconfig` 不在明文 dynstr、却成功 hook）这条路径有效。
+- **解析路径**：符号地址从旧 so `<tools-root>/_reverse/libbluetooth_jni.so` 的 `.gnu_debugdata`（xz 解压→ELF symtab，24815 符号）拿到；mangled name 是稳定的，运行时按名解析即可。`elf_symbols.cpp:141` 已支持解压 `.gnu_debugdata`，B 实验证明真机上内部符号（`bta_av_ci_setconfig` 不在明文 dynstr、却成功 hook）这条路径有效。
   - ⚠️ 版本差异风险：旧 so 地址仅供理解逻辑，**真机必须按 mangled name 解析**，不能硬编码地址。装机后先看 `*_installed` 日志确认 hook 是否装上（沿用 B 实验的确认方式）。
 
 ### 34.2 P3：强制 `SelectSourceCodec` 选 L2HC —— 反汇编结论
@@ -1574,7 +1574,7 @@ SelectSourceCodec(this, peer) -> codec_config*
 
 ### 35.7 xref 实测结论（20:27，待验证 2 已查清）+ 剩余待验证
 
-**xref 方法**：`llvm-objdump -d`（NDK30）全量反汇编旧 so（`G:/L2HC/_reverse/libbluetooth_jni.so`），grep `bl.*67df18`；`llvm-nm -n` 取 `.cache/old_debugdata.elf` 的 24813 个符号，按地址区间把调用点归属函数。
+**xref 方法**：`llvm-objdump -d`（NDK30）全量反汇编旧 so（`<tools-root>/_reverse/libbluetooth_jni.so`），grep `bl.*67df18`；`llvm-nm -n` 取 `.cache/old_debugdata.elf` 的 24813 个符号，按地址区间把调用点归属函数。
 
 **★ 确凿结论：`FindPeerSink@0x67df18` 共 8 处调用，跨 5 个函数**（不是 §34.2 记的「SelectSourceCodec 内部 1 处」）：
 
@@ -1646,7 +1646,7 @@ SelectSourceCodec(this, peer) -> codec_config*
 
 ### 35.7d 探测结果实测判读（20:43，装机 + logcat）——两个关键问题全部有解
 
-**装机**：设备 `ed35afed` 在线。装前备份当前包到 `G:/L2HC/work/logs/device_backup/codecinjector_before_probe_20261211_2043.apk`（8.89MB，md5 `90fb36a7…`，B 实验版）。装探测版 APK（md5 `c0adae02…`），`logcat -c`，蓝牙 disable→enable，蓝牙进程 pid 21929。`echo_symbols a=11 b=11`（11/11 符号全部解析成功）、`echo_installed` 出现。
+**装机**：设备 `<device-serial>` 在线。装前备份当前包到 `<work>/logs/device_backup/codecinjector_before_probe_20261211_2043.apk`（8.89MB，md5 `90fb36a7…`，B 实验版）。装探测版 APK（md5 `c0adae02…`），`logcat -c`，蓝牙 disable→enable，蓝牙进程 pid 21929。`echo_symbols a=11 b=11`（11/11 符号全部解析成功）、`echo_installed` 出现。
 
 **★ 探测 a — index 铁证（真机）**：
 ```
@@ -1743,8 +1743,8 @@ audio_flinger: 所有输出线程 AUDIO_DEVICE_OUT_SPEAKER             ← 扬�
 - **但本次操作打点没抓到**，两次失误（都要避免重犯）：
   1. logcat buffer 仅 2MiB，被游戏日志冲掉——`dumpsys`/buffer 里的 probe 打点全没了；
   2. 后台抓取用了 `adb logcat ... > file &`（shell `&`），主 shell 被工具回收时子进程一起死（后台任务 2s 即 failed，文件停在 21:05:25，未覆盖用户操作）。
-- **正确的后台抓取方式**：前台命令 `adb -s ed35afed logcat -v threadtime -s CodecInjector:W > file 2>&1` + 工具参数 `run_in_background=true`（工具管理进程生命周期，**不用 shell `&`**）。已用蓝牙开关验证有效（29KB 完整打点）。
-- 冷启动/蓝牙开关健康路径下 `force_l2hc_select` 不命中是**预期**（首次即 L2HC，codec_index≠1）。**待重测**：坏路径下能否命中。设备现为 P3 版、冷启动健康、后台日志持续落盘 `G:/CodecInjector/.cache/p3_verify_logcat2.txt`。
+- **正确的后台抓取方式**：前台命令 `adb -s <device-serial> logcat -v threadtime -s CodecInjector:W > file 2>&1` + 工具参数 `run_in_background=true`（工具管理进程生命周期，**不用 shell `&`**）。已用蓝牙开关验证有效（29KB 完整打点）。
+- 冷启动/蓝牙开关健康路径下 `force_l2hc_select` 不命中是**预期**（首次即 L2HC，codec_index≠1）。**待重测**：坏路径下能否命中。设备现为 P3 版、冷启动健康、后台日志持续落盘 `<project>/.cache/p3_verify_logcat2.txt`。
 
 #### 35.9.5 坏路径重测（21:08）—— P3 未命中，定位到握手门控迟到
 

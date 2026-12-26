@@ -99,7 +99,7 @@ if (FORCE_FULL_CYCLE && srcOk && codec == CODEC_L2HC
 
 **本轮可做的静态 + 编译验证**：
 1. `git diff --name-only` 只含 `OutputRebuildProbe.java` + 本文档。
-2. `JAVA_HOME=G:/L2HC/work/tools/jdk-21.0.13.1+2 bash G:/CodecInjector/build-g.sh` BUILD SUCCESSFUL。
+2. `JAVA_HOME=<work>/tools/jdk-21.0.13.1+2 bash <project>/build-g.sh` BUILD SUCCESSFUL。
 3. 用日志回放核对：把 6 个坏路径样本的 src 逐条喂进门控表达式，确认全部 `srcOk=true`；
    把 80 条 CONFIG_CHANGE 样本喂入，确认全部被挡（这一步纯离线，不需要设备）。
 

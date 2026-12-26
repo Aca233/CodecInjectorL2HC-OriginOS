@@ -1,7 +1,7 @@
-# 高清空间音频 HVS 1.5 移植进展（副本 G:/DB/CodecInjector）
+# 高清空间音频 HVS 1.5 移植进展（副本 <workspace>/CodecInjector）
 
 > 作者：极昼D  
-> 副本独立于主项目 `G:/CodecInjector`，主项目未改动。
+> 副本独立于主项目 `<project>`，主项目未改动。
 
 ## 当前已实现（M2 + M3 + M4 离线代码）
 
@@ -85,13 +85,13 @@ INDHVS_SET_ROOM --ei room 0..3
 本机 Gradle 离线缓存中没有 `junit:junit:4.13.2`，因此本轮绕过 Gradle test 任务，直接用 JDK 21 + Gradle 自带的 junit/hamcrest 跑通：
 
 ```powershell
-$jdk='G:\L2HC\work\tools\jdk-21.0.13.1+2\bin'
-$junit='G:\L2HC\work\tools\gradle-8.11.1-extract\gradle-8.11.1\lib\junit-4.13.2.jar'
-$ham='G:\L2HC\work\tools\gradle-8.11.1-extract\gradle-8.11.1\lib\hamcrest-core-1.3.jar'
-& "$jdk\javac.exe" -encoding UTF-8 -cp $junit -d G:\DB\CodecInjector\.cache\mbb_junit_classes `
-  G:\DB\CodecInjector\codec-l2hc\src\main\java\io\github\wxxsfxyzm\codecinjector\l2hc\L2hcMbbProtocol.java `
-  G:\DB\CodecInjector\codec-l2hc\src\test\java\io\github\wxxsfxyzm\codecinjector\l2hc\L2hcMbbProtocolTest.java
-& "$jdk\java.exe" -cp "G:\DB\CodecInjector\.cache\mbb_junit_classes;$junit;$ham" `
+$jdk='<work>/tools\jdk-21.0.13.1+2\bin'
+$junit='<work>/tools\gradle-8.11.1-extract\gradle-8.11.1\lib\junit-4.13.2.jar'
+$ham='<work>/tools\gradle-8.11.1-extract\gradle-8.11.1\lib\hamcrest-core-1.3.jar'
+& "$jdk\javac.exe" -encoding UTF-8 -cp $junit -d <project>/.cache\mbb_junit_classes `
+  <project>/codec-l2hc\src\main\java\io\github\wxxsfxyzm\codecinjector\l2hc\L2hcMbbProtocol.java `
+  <project>/codec-l2hc\src\test\java\io\github\wxxsfxyzm\codecinjector\l2hc\L2hcMbbProtocolTest.java
+& "$jdk\java.exe" -cp "<project>/.cache\mbb_junit_classes;$junit;$ham" `
   org.junit.runner.JUnitCore io.github.wxxsfxyzm.codecinjector.l2hc.L2hcMbbProtocolTest
 ```
 
@@ -102,24 +102,24 @@ $ham='G:\L2HC\work\tools\gradle-8.11.1-extract\gradle-8.11.1\lib\hamcrest-core-1
 副本中已验证通过的离线构建方式（JDK 25 必须，项目 `gradle/gradle-daemon-jvm.properties` 要求 25）：
 
 ```powershell
-$env:JAVA_HOME='G:\L2HC\work\tools\jdk-25.0.5.1+2'
-$env:GRADLE_USER_HOME='G:\DB\CodecInjector\.gradle-home'
-$env:TMP='G:\DB\CodecInjector\.cache\tmp'
-$env:TEMP='G:\DB\CodecInjector\.cache\tmp'
-$env:GRADLE_OPTS='-Xmx2g -Dfile.encoding=UTF-8 -Djava.io.tmpdir=G:\DB\CodecInjector\.cache\tmp'
-Set-Location G:\DB\CodecInjector
-& 'G:\L2HC\work\tools\gradle-9.9.2-extract\gradle-9.9.2\bin\gradle.bat' `
-  -I G:\DB\CodecInjector\.cache\proxy-init.gradle `
+$env:JAVA_HOME='<work>/tools\jdk-25.0.5.1+2'
+$env:GRADLE_USER_HOME='<project>/.gradle-home'
+$env:TMP='<project>/.cache\tmp'
+$env:TEMP='<project>/.cache\tmp'
+$env:GRADLE_OPTS='-Xmx2g -Dfile.encoding=UTF-8 -Djava.io.tmpdir=<project>/.cache\tmp'
+Set-Location <workspace>/CodecInjector
+& '<work>/tools\gradle-9.9.2-extract\gradle-9.9.2\bin\gradle.bat' `
+  -I <project>/.cache\proxy-init.gradle `
   :app:assembleDebug --offline --console=plain --no-daemon
 ```
 
-产物：`G:\DB\CodecInjector\app\build\outputs\apk\debug\app-debug.apk`（2026-12-19 23:22，6,542,837 B；`classes4.dex` 已确认包含 `L2hcMbbSpatial`、`L2hcMbbProtocol`、`HVS_TRACKING_ON`）。
+产物：`<project>/app\build\outputs\apk\debug\app-debug.apk`（2026-12-19 23:22，6,542,837 B；`classes4.dex` 已确认包含 `L2hcMbbSpatial`、`L2hcMbbProtocol`、`HVS_TRACKING_ON`）。
 
 ## 上机测试步骤（手机+耳机连上后）
 
 1. 推送 HVS 资产（需要 adb root）：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File G:\DB\CodecInjector\scripts\push-hvs-assets.ps1
+   powershell -ExecutionPolicy Bypass -File <project>/scripts\push-hvs-assets.ps1
    ```
    脚本会整理 25 个 `room_XX.bin`、HRTF、reverb、`libaudio_hvs_1_5.so` 到 `/data/misc/bluetooth/` 并 `chown bluetooth:bluetooth`、`restorecon`。
 
@@ -185,13 +185,13 @@ Set-Location G:\DB\CodecInjector
 
 `dlopen failed: "/data/misc/bluetooth/libaudio_hvs_1_5.so" .dynamic section header was not found`
 
-已在 `G:\DB\huawei-spatial-audio\tools\repair_hvs_elf.py` 中实现修复：保留全部 PT_LOAD/PT_DYNAMIC 不变，在文件尾追加最小合法 section table（`.dynstr` + `SHT_DYNAMIC` + `.shstrtab`），重写 `e_shoff/e_shnum/e_shstrndx`。修复后库 226,268 B，真机 `dlopen` 成功，`AudioHvsGetSize/Init/SetPara/Apply` 全部可调用。**不要直接把 ODM 原始 so 推到手机**，必须用 `deploy/hvs/libaudio_hvs_1_5.so`。
+已在 `<workspace>/huawei-spatial-audio\tools\repair_hvs_elf.py` 中实现修复：保留全部 PT_LOAD/PT_DYNAMIC 不变，在文件尾追加最小合法 section table（`.dynstr` + `SHT_DYNAMIC` + `.shstrtab`），重写 `e_shoff/e_shnum/e_shstrndx`。修复后库 226,268 B，真机 `dlopen` 成功，`AudioHvsGetSize/Init/SetPara/Apply` 全部可调用。**不要直接把 ODM 原始 so 推到手机**，必须用 `deploy/hvs/libaudio_hvs_1_5.so`。
 
 ### 2. 资源文件部署（HarmonyOS 4+ 云端 03 v6.4 参数）
 - `/data/misc/bluetooth/libaudio_hvs_1_5.so`：owner `bluetooth:bluetooth`，mode `755`，SELinux `u:object_r:system_lib_file:s0`
 - `/data/misc/bluetooth/hvs/`：`hvs_config.xml`、`hrtfConfig.bin`、`reverbConfig.bin`、`room_00.bin..room_24.bin`（25 个 0x3a58 blob），owner `bluetooth:bluetooth`，目录 `755`，文件 `644`，context `u:object_r:bluetooth_data_file:s0`
 
-一键推送脚本：`python G:\DB\huawei-spatial-audio\tools\deploy_hvs_to_device.py ed35afed`。
+一键推送脚本：`python <workspace>/huawei-spatial-audio\tools\deploy_hvs_to_device.py <device-serial>`。
 真机日志验证（2026-12-21 09:29:39）：
 `stage=hvs event=lib_loaded` → `asset_loaded hrtfConfig.bin` → `asset_loaded reverbConfig.bin` → `stage=hvs event=init_ok state=744064 scratch=6748672` → `stage=hvs event=enabled mode=1 room=5`。
 
@@ -225,7 +225,7 @@ Set-Location G:\DB\CodecInjector
 - 同固件自带的 **32 位库** `lib/libaudio_hvs_1_5.so` 的 dynsym 明确给出两表 st_size=1920，其后向表完整，且逐元素等于前向表的共轭（偶数位 cos 不变、奇数位 sin 取反）。由此确认 64 位库的 `.data` 中该表被破坏，而不是算法/参数问题。
 
 ### 修复
-- 修复内容：把 `0xa3a0` 的 480 个 float 取共轭（`bwd[1::2] = -fwd[1::2]`）写入 `0xab20`；已集成进 `G:\DB\huawei-spatial-audio\tools\repair_hvs_elf.py`（在修复 section header 的同时做，重跑会打印 `repaired 268/480 corrupted floats`）。
+- 修复内容：把 `0xa3a0` 的 480 个 float 取共轭（`bwd[1::2] = -fwd[1::2]`）写入 `0xab20`；已集成进 `<workspace>/huawei-spatial-audio\tools\repair_hvs_elf.py`（在修复 section header 的同时做，重跑会打印 `repaired 268/480 corrupted floats`）。
 - 修复后 `deploy/hvs/libaudio_hvs_1_5.so` 为 226,268 B，sha256 `e5827f9e960ee841fa74c257e35e81deebd4fc32a13b3cdae31e0d4c64e6f02d`；原始损坏备份在 `deploy/hvs/libaudio_hvs_1_5.so.orig-backwardtable`。
 - `push-hvs-assets.ps1` 已改为使用该修复库（不再直接推 ODM 原始 lib64）；`deploy_hvs_to_device.py` 本来就推 `deploy/hvs/`。
 
@@ -248,9 +248,9 @@ Set-Location G:\DB\CodecInjector
 - 反查 `libl2hcV2.so`：`AudioL2hcEncSetParam` 只把 rate/bits/channels/frame/bitrate（key 1/2/3/4/5）传给内部 `SetParam`，`VendorParams.reserved[2]` 完全未读；`AudioL2hcEncApply` 只使用 `VendorIo` 的 in/in_bytes/out/out_bytes，尾部 `tail[56]` 未读。因此华为 `btif_av_codec_config_change` 的 `app type 3` 并不是通过编码器参数/码流元数据传给耳机的；当前 FreeClip2 掩码最高档 320 kbps 也已与参考抓包一致，暂不把“码率不对”列为根因。
 - 华为 AAM16 的 MBB 发送全部走 `IConnectDevice`（`v5.f.x()`），未使用裸 SPP；iConnect vdex 内可见 `0000FD9A` / `0000FDEE` 两个 Huawei Nearby UUID 及 `BluetoothNearbySocket`、`LINK_TYPE_BLE`、`connect service AUDIO_ACCESSORY_MANAGER` 等字符串。FreeClip2 的 BR/EDR SDP 只有 1101 和 ByteDance 自定义 UUID，没有 FD9A/FDEE，所以它们更可能是 BLE/Nearby 通道。怀疑 1101 上的兼容 MBB 能 ACK 58/5A/A7，但 59 IMU 高频流只在 iConnect（可能为 BLE GATT）通道上报。
 - 为真机恢复后验证，新增 `HvsBleProbe.java`（极昼D）与调试广播 `HVS_BLE_PROBE`（发往 `com.android.bluetooth`）：
-  `adb shell su -c 'am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_BLE_PROBE --es mac C0:E5:79:96:48:4E --ei hold_ms 20000'`
+  `adb shell su -c 'am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.codecinjector.action.HVS_BLE_PROBE --es mac <redacted-mac> --ei hold_ms 20000'`
   会以 TRANSPORT_LE 连接、枚举全部 GATT service/characteristic、日志 `stage=ble_probe`；若发现 FD9A/FDEE 厂商服务会自动开启 notify 并按 5A/A7/58 顺序写入，收到通知会打印 `event=notify ... raw=`。可用 `--es hex <HEX>` 指定单帧、`--es char_uuid <UUID>` 指定写特征、`--ez notify false` 关闭自动通知。
-- 已重新构建 `app/build/outputs/apk/debug/app-debug.apk`，sha256 `4bbf9d7f2dd80697271d95b9e6f329fc5ad1000841d231d939dc5b074af242f0`。本轮手机 `ed35afed` 离线（adb 仅 emulator-5554），尚未安装/真机验证；装新 APK 后仍需重启蓝牙进程加载模块。
+- 已重新构建 `app/build/outputs/apk/debug/app-debug.apk`，sha256 `4bbf9d7f2dd80697271d95b9e6f329fc5ad1000841d231d939dc5b074af242f0`。本轮手机 `<device-serial>` 离线（adb 仅 emulator-5554），尚未安装/真机验证；装新 APK 后仍需重启蓝牙进程加载模块。
 ## 2026-12-21 Mate80P 蓝牙握手逻辑逆向：HVS 与 L2HC 3/4 到底发什么包（极昼D）
 
 对象：`G:\\L2HC\\mate80p\\extract\\bt_clean\\libbluetooth.so`（含 `.gnu_debugdata` 内部符号表，可恢复函数名）。
@@ -312,14 +312,14 @@ adb shell su -c 'am broadcast -p com.android.bluetooth -a io.github.wxxsfxyzm.co
 adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble_probe|rx_imu|rx cmd=59)'
 ```
 - 先看 `stage=ble_scan event=adv` 是否有 FD9A/FDEE ServiceData 或不同 BLE MAC；再看 `stage=ble_probe event=service/char` 枚举出的厂商服务与可写/可通知特征；若出现 `event=notify raw=...` 且含 `2B 59`，即可确认 59 走 BLE GATT。
-- 当前 APK：`app/build/outputs/apk/debug/app-debug.apk`，9,079,129 B，sha256 `94eda0c8ae1fb759db1d0b56c9411f96cad7a19f0d4141e59443fb0a47b02e5a`（构建成功，真机 `ed35afed` 仍离线，尚未安装验证）。
+- 当前 APK：`app/build/outputs/apk/debug/app-debug.apk`，9,079,129 B，sha256 `94eda0c8ae1fb759db1d0b56c9411f96cad7a19f0d4141e59443fb0a47b02e5a`（构建成功，真机 `<device-serial>` 仍离线，尚未安装验证）。
 ## 2026-12-22 09:10 复盘：FD9A 是 iConnect TrustPair SPP、FDEE 是 CloseRange 信标；HVS 59 通道仍未打通（极昼D）
 
-### 本轮真机结果（ed35afed 在线）
+### 本轮真机结果（<device-serial> 在线）
 - `HVS_UUID_PROBE --es uuid 0000FD9A... --ez listen true --ei hold_ms 10000`：RFCOMM 连接成功，**连接后约 50ms 耳机主动发来一帧 `5A 00 03 00 01 06 3E BD`**（标准 5A 帧，payload `01 06`，CRC16 正确）；之后监听 10s 保持连接、无 EOF。
 - 同一通道发送 `5A 00 03 00 01 07 2E 9C`（对应 01 07）、`5A 00 06 00 2B 58 01 01 01 42 09`、裸 `2B 58 01 01 01`：均无响应，也收不到 `2B 59`；连接一直保持到 hold_ms 结束。
 - `0000FDEE...` RFCOMM：SDP 查询直接 `FAILURE scn:0`，无法连接；自定义 UUID `9664AA26-D76C-43AD-9775-D310F253A408` 同样 SDP `FAILURE scn:0`。
-- BLE 广播仍为 `addr=C0:E5:79:96:48:4E name=HUAWEI FreeClip 2 典藏版 sdata=0000fdee...:010203DF0C00000173050353AB6464F290`；GATT `TRANSPORT_LE` 直连仍 30s 超时 `GATT_CONN_TIMEOUT(147)`。
+- BLE 广播仍为 `addr=<redacted-mac> name=HUAWEI FreeClip 2 典藏版 sdata=0000fdee...:010203DF0C00000173050353AB6464F290`；GATT `TRANSPORT_LE` 直连仍 30s 超时 `GATT_CONN_TIMEOUT(147)`。
 - 当前模块/SmartAudio 状态仍为 L2HC 48k/24bit/STEREO，`Streaming: true`；`hvs_control` 显示 `status=enabled=1 mode=1 ... tracking=1 mbb=tracking=1 ... owner=1 owner_spp=1`；SmartAudio bridge 未收到 `rx_imu`/`rx cmd=59`。
 
 ### 反编译结论（Mate80P 固件 + iConnect）
@@ -339,7 +339,7 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 4. 若目标是“可用即可”，可回头评估**独立空间音频（耳机内置渲染/头部追踪）** 与 L2HC 的互斥是否能在固件层或模块层规避（但当前 FreeClip2 实测互斥，且与高清空间音频不是同一路径）。
 
 ### 当前 APK
-- `app/build/outputs/apk/debug/app-debug.apk`，9,079,129 B，sha256 `ec886236ec2978891cce627958bd061c9ad899b072576795d26c455af248c0cf`（含裸 59 解析、BLE scan、UUID listen-only；已安装到 ed35afed）。
+- `app/build/outputs/apk/debug/app-debug.apk`，9,079,129 B，sha256 `ec886236ec2978891cce627958bd061c9ad899b072576795d26c455af248c0cf`（含裸 59 解析、BLE scan、UUID listen-only；已安装到 <device-serial>）。
 
 ## 2026-12-22 12:05 关键突破：2B59 IMU 走 HID 中断通道（PSM 0x0013），已在蓝牙进程加 HID 报告 hook（极昼D）
 
@@ -354,7 +354,7 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 - 新增 codec-l2hc/src/main/cpp/hvs_hid_hook.h/.cpp：在蓝牙进程 codec bind 时按修饰名 _Z14bta_hh_co_datahPht 从 libbluetooth_jni.so 的 .gnu_debugdata 解析 ta_hh_co_data(unsigned char, unsigned char*, unsigned short)（当前小米库偏移 0x62fcac）并用现有 port::add_hook inline hook；在 ta_hh_data_act 把 HID 报告交给 UHID 前先看到 2B 59 ...。
 - 解析逻辑与 Java L2hcMbbProtocol.parseImuReport 一致：TLV1 type=1 len=4 读 int32 order；TLV2 type=2 len=16 读 4 个 LE float；order==-1 丢弃；映射 HVS {w,x,y,z}={f0,f2,-f3,-f1} 后直接调用 l2hc::hvs::set_quaternion（同一 libcodecinjector.so 内），仅在 hvs::enabled() 且 mode=1 时有实际效果。
 - l2hc_codec.cpp 的 ind_encoder() 在 cho::install(stack) 后调用 hvs_hid::install(stack)；失败只打日志不致命。日志：stage=module event=hvs_hid_symbols/installed/imu/parse_failed/symbol_missing（tag CodecInjector），hvs_hid_imu 首 3 帧、之后每 360 帧一条。
-- CMakeLists.txt 加入 hvs_hid_hook.cpp。pp-debug.apk 已重新构建：sha256 3113f929fca4ba84eeec56e95b20a05d9f9320475c7db2f2cb2454ed8b6d06a4，9081673 B。手机当前离线，尚未安装到 ed35afed。
+- CMakeLists.txt 加入 hvs_hid_hook.cpp。pp-debug.apk 已重新构建：sha256 3113f929fca4ba84eeec56e95b20a05d9f9320475c7db2f2cb2454ed8b6d06a4，9081673 B。手机当前离线，尚未安装到 <device-serial>。
 
 ### 真机验证步骤
 1. db install -r app-debug.apk，关再开蓝牙（或 su -c killall com.android.bluetooth）让新 libcodecinjector.so 加载；确认 HVS 已开启且模式=跟随（broadcast HVS_ON / HVS_MODE --ei mode 1）。
@@ -376,7 +376,7 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 - `l2c_echo_protocol.h`：新增 `kSvcAudioScene=0x02 / kCmdAudioScene=0x01 / kMsgAudioScene=0x02`，帧形如 `3F 02 01 02 01 00 <scene> <crc16le>`（对应原生 `HiechoSendScene` 构造的 `[02 01 00 scene]`）。
 - `l2c_echo_hook` 新增 `send_audio_scene(bd, scene)`；`L2hcNative.nativeSendHiechoAudioScene(byte[6], scene)` 在蓝牙进程调用。
 - `HuaweiSmartAudioBridge`：2B58 Follow 发送成功后广播 `ACTION_HIECHO_SCENE`（17）；暂停虚拟停止、切固定/关闭、SPP 断开时恢复 0（SPP 断开同时清缓存，重连后重新发 17）。`L2hcFeature` 接收广播并按当前 active device 的 RawAddress（地址逆序）调用 native。
-- 已构建 `app/build/outputs/apk/debug/app-debug.apk`；本轮手机 `ed35afed` 离线（adb 只剩 emulator-5554），尚未安装与真机验证。真机验证看日志 `hvs_control event=hiecho_scene scene=17 ok=1`、`echo_req_sent`（svc=2, len=9）与耳机应答 `echo_rx_rsp`。
+- 已构建 `app/build/outputs/apk/debug/app-debug.apk`；本轮手机 `<device-serial>` 离线（adb 只剩 emulator-5554），尚未安装与真机验证。真机验证看日志 `hvs_control event=hiecho_scene scene=17 ok=1`、`echo_req_sent`（svc=2, len=9）与耳机应答 `echo_rx_rsp`。
 ## 2026-12-22 暂停/恢复后头部追踪原点未重置排查（极昼D）
 
 - 现象：播放中暂停再恢复，空间音频仍偏向暂停前的歪头方向，未回到正前方。
@@ -422,9 +422,9 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 - `L2hcFeature.registerHvsHidGuard` hook `com.android.bluetooth.hid.HidHostService.connect(BluetoothDevice)`：当 HVS 开启且目标为 `BluetoothClass.Device.Major.AUDIO_VIDEO` 时返回 false，阻止手机侧主动 connect；耳机入站 HID 连接不经过该 Java 方法，不受影响。
 - 日志：`stage=hvs_hid_guard installed=1`、`stage=hvs_hid_guard event=skip_phone_connect addr=... name=...`。
 
-### 真机验证（ed35afed，2026-12-23 10:50）
+### 真机验证（<device-serial>，2026-12-23 10:50）
 - 重启蓝牙后未手动连接：`10:50:09.586` HEADSET 自动 CONNECTING，`10:50:10.679` CONNECTED，`10:50:11.142` A2DP CONNECTED。
-- `10:50:09.686` `skip_phone_connect addr=C0:E5:79:96:48:4E`；btsnoop 确认由耳机（DEV->PHONE）发起 HID Control/Interrupt，手机本地 `control_cid=0x0048, intr_cid=0x004a` 保持 CONNECTED。
+- `10:50:09.686` `skip_phone_connect addr=<redacted-mac>`；btsnoop 确认由耳机（DEV->PHONE）发起 HID Control/Interrupt，手机本地 `control_cid=0x0048, intr_cid=0x004a` 保持 CONNECTED。
 - `10:50:11.804` `hvs_stream_start mode=1`；`10:50:12.502` `imu_follow_ack ok=1`；`10:50:12.505` `hvs_recenter_ack reset=1`；`10:50:12.523` 收到 `2B59` 并输出 `hvs_hid_imu a=1`；L2HC 48k 正常。
 - 结论：重启蓝牙→自动回连→HID 保持→2B59 进 HVS 已通过链路/数据验证；实际佩戴摇头听感由用户确认（用户反馈有效果）。
 
@@ -446,7 +446,7 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 - 当前 HyperOS 无华为 AWARE `getAppType` 服务，模块暂不识别“游戏前台→21”，HVS 开启时统一发 17；后续若接入游戏前台检测再切 21。
 - 智慧音频“游戏低延迟/智能游戏低延迟”卡片走 MBB `2B 6C 01 01 01/00`（查询 `2B 6C 02 00/03 00`），与 Hiecho AudioMgmt scene 17 是两条独立路径；本轮未改其 UI/能力门禁，真机需确认点击后 SPP 日志出现 `rx_other cmd=6c` 及耳侧延迟变化。
 - 本轮已离线构建 `app-debug.apk` 成功；待手机连接后验证 `echo_lcb_order_flip`/`echo_req_sent`（svc=2）、`hvs_control event=hiecho_scene scene=17 ok=1`，再测试游戏前后台切换是否需要补 21。
-### 低延迟场景真机验证（ed35afed，2026-12-23 13:51）
+### 低延迟场景真机验证（<device-serial>，2026-12-23 13:51）
 - 新 APK 安装并重启蓝牙后：`echo_lcb_order_flip`（逆序地址兜底命中）、`echo_req_sent a=9 b=2`、`echo_audio_scene a=1 b=17`、`echo_rx_rsp a=513 b=9`（耳机应答 AudioMgmt 0x0201），Hiecho scene 17 已真正送达。
 - 用户反馈低延迟模式听感正常，但偶发短暂断音。同期 BQR 多次上报 `A2DP choppy(0x03)`（mGlitchCount 1~3，RSSI -50~-59，linkQuality=MEDIUM，retransmission/noRx 偏高），未见 codec fallback/reconfigure 或 Hiecho 场景重复发送；初步判断为 640k L2HC 在中等链路质量下的空口 choppy，而非低延迟场景逻辑本身。
 
@@ -477,7 +477,7 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 ## HVS 俯仰响度异常（低头变大）根因定位（2026-12-23，极昼D）
 
 - 现象：真机/模拟中低头（`2B59` raw `f2>0`）时 HVS 总 RMS 变大；独立空间音频则是低头变小。
-- 根因一（数据链路）：`p60p/tools/erofs.py` 未处理 EROFS `LZ4_0PADDING`。压缩 pcluster 右对齐在 4 KiB 块尾，前面有任意长度 0 填充；旧读取器只跳过 0/1 个零，导致 ODM 的 `hvs_config.xml`/`reverbConfig.bin` 及 `libaudio_hvs_1_5.so` 尾部数据被误当作 plain/零填充。已新增 `G:\DB\huawei-spatial-audio\tools\erofs_fixed.py`（遍历前导零后 LZ4 解码），重提取后 64 位 HVS 的 backward twiddle 表与 32 位库逐字节一致，`repair_hvs_elf.py` 报 0/480 修复。
+- 根因一（数据链路）：`p60p/tools/erofs.py` 未处理 EROFS `LZ4_0PADDING`。压缩 pcluster 右对齐在 4 KiB 块尾，前面有任意长度 0 填充；旧读取器只跳过 0/1 个零，导致 ODM 的 `hvs_config.xml`/`reverbConfig.bin` 及 `libaudio_hvs_1_5.so` 尾部数据被误当作 plain/零填充。已新增 `<workspace>/huawei-spatial-audio\tools\erofs_fixed.py`（遍历前导零后 LZ4 解码），重提取后 64 位 HVS 的 backward twiddle 表与 32 位库逐字节一致，`repair_hvs_elf.py` 报 0/480 修复。
 - 根因二（配置版本）：此前 `deploy/hvs` 使用的是 AAM 云端 03 包（`VERSION="6.4"`），而 Mate80 Pro ODM 自带的是 `VERSION="6.3"`。AAM16 `ConfigDownloadManager` 在检测到 `/odm/etc/hvs/{hrtfConfig.bin,reverbConfig.bin,hvs_config.xml}` 时优先认为 ODM 文件可用；官方手机用的是同固件配套的 ODM 6.3 配置，而非云 6.4。
 - Unicorn 验证（`Audio HVS 3.0.1` + room_05，AAM16 映射 `{f0,f2,-f3,-f1}`，输入 440/1000 Hz 8 块）：
 
@@ -486,7 +486,7 @@ adb logcat -d -v brief | Select-String 'CodecInjector.*(stage=ble_scan|stage=ble
 | 云 03（v6.4，旧部署） | 0.143260 | 0.149050（+4.0%，变大） | 0.113838 |
 | ODM 6.3（新部署） | 0.170566 | 0.164128（-3.8%，变小） | 0.133262 |
 
-- 处理：部署资源已切换为从 `u_odm.img` 正确重提取的 ODM 6.3 资产（`hvs_config.xml`/`reverbConfig.bin`/`room_00..24.bin`/`hrtfConfig.bin`）与干净重构建的 `libaudio_hvs_1_5.so`；旧云 6.4 部署备份在 `G:\DB\huawei-spatial-audio\deploy\hvs-cloud03-backup`。代码已恢复官方 AAM16 映射 `{f0,f2,-f3,-f1}`，不再翻转俯仰轴。
+- 处理：部署资源已切换为从 `u_odm.img` 正确重提取的 ODM 6.3 资产（`hvs_config.xml`/`reverbConfig.bin`/`room_00..24.bin`/`hrtfConfig.bin`）与干净重构建的 `libaudio_hvs_1_5.so`；旧云 6.4 部署备份在 `<workspace>/huawei-spatial-audio\deploy\hvs-cloud03-backup`。代码已恢复官方 AAM16 映射 `{f0,f2,-f3,-f1}`，不再翻转俯仰轴。
 - 注意：资产位于手机 `/data/misc/bluetooth/hvs/`，需重新执行 `deploy_hvs_to_device.py <serial>` 推送，仅重装 APK 不会更新资源。
 
 ---

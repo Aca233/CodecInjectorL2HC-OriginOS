@@ -2,8 +2,8 @@
 // Hiecho 帧构造的字节级回归。
 //
 // 期望值全部取自真实抓包，不是手算的：
-//   G:/L2HC/work/logs/xiaomi/btsnoop_fe35.log   —— 老项目在小米上跑通的那次会话
-//   G:/L2HC/work/logs/huawei/bt_log/btsnoop_hci_20261108_191615.log —— 华为真机
+//   <work>/logs/xiaomi/btsnoop_fe35.log   —— 老项目在小米上跑通的那次会话
+//   <work>/logs/huawei/bt_log/btsnoop_hci_20261108_191615.log —— 华为真机
 // 每一帧都要能逐字节复现，否则上机就是白试。
 #include <cassert>
 #include <cstdint>
