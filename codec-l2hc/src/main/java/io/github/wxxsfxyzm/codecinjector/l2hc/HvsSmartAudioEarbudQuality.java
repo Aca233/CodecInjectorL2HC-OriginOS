@@ -395,7 +395,10 @@ final class HvsSmartAudioEarbudQuality {
 
     private static Method resolveStaticStringHolder(Class<?> holderClass) {
         Method named = findMethodDeep(holderClass, "w", String.class);
-        if (named != null && Modifier.isStatic(named.getModifiers())) return named;
+        if (named != null && Modifier.isStatic(named.getModifiers())
+                && holderClass.isAssignableFrom(named.getReturnType())) {
+            return named;
+        }
         List<Method> matches = new ArrayList<>();
         for (Class<?> c = holderClass; c != null && c != Object.class; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {

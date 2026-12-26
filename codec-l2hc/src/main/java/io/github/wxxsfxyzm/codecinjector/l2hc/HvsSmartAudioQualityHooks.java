@@ -232,14 +232,27 @@ final class HvsSmartAudioQualityHooks {
         if (serviceMarker != null) {
             Class<?> serviceClass = serviceMarker.getDeclaringClass();
             Method serviceSet = null;
+            // 同类方法可能不止一个；必须同时校验枚举常量名并保证唯一，避免像
+            // publishSmartHdCache 那样按遍历顺序命中错误的同名签名方法（极昼D）。
+            List<Method> setters = new ArrayList<>();
             for (Method m : serviceClass.getDeclaredMethods()) {
                 Class<?>[] ps = m.getParameterTypes();
-                if (m.getReturnType() == void.class && ps.length == 2
-                        && ps[0] == String.class && ps[1].isEnum()) {
-                    serviceSet = m;
-                    hdServiceEnumClass = ps[1];
-                    break;
+                if (m.getReturnType() != void.class || ps.length != 2
+                        || ps[0] != String.class || !ps[1].isEnum()) {
+                    continue;
                 }
+                if (!hasEnumConstant(ps[1], "QUALITY_FIRST")
+                        || !hasEnumConstant(ps[1], "CONNECT_FIRST")) {
+                    continue;
+                }
+                setters.add(m);
+            }
+            if (setters.size() == 1) {
+                serviceSet = setters.get(0);
+                hdServiceEnumClass = serviceSet.getParameterTypes()[1];
+            } else if (setters.size() > 1) {
+                log("stage=smart_audio_quality event=service_hook_failed"
+                        + " reason=ambiguous_enum_setter n=" + setters.size());
             }
             if (serviceSet != null) {
                 hdServiceSetMethod = serviceSet;
@@ -275,14 +288,19 @@ final class HvsSmartAudioQualityHooks {
                 .returnType("void"), loader, "drouter_marker");
         if (routerMarker != null) {
             Class<?> routerClass = routerMarker.getDeclaringClass();
+            List<Method> getters = new ArrayList<>();
             for (Method m : routerClass.getDeclaredMethods()) {
                 if (!Modifier.isStatic(m.getModifiers()) || m.getReturnType() == void.class) continue;
                 Class<?>[] ps = m.getParameterTypes();
                 if (ps.length == 2 && ps[0] == Class.class && ps[1] == String.class) {
-                    m.setAccessible(true);
-                    hdRouterGetMethod = m;
-                    break;
+                    getters.add(m);
                 }
+            }
+            if (getters.size() == 1) {
+                hdRouterGetMethod = getters.get(0);
+                hdRouterGetMethod.setAccessible(true);
+            } else if (getters.size() > 1) {
+                log("stage=smart_audio_quality event=router_lookup_ambiguous n=" + getters.size());
             }
         }
         log("stage=smart_audio_quality event=router_lookup get="
@@ -635,25 +653,38 @@ final class HvsSmartAudioQualityHooks {
             @SuppressWarnings({"unchecked", "rawtypes"})
             Object value = Enum.valueOf((Class<? extends Enum>) hdServiceEnumClass,
                     preferred ? "QUALITY_FIRST" : "CONNECT_FIRST");
+            Object callback = null;
+            Method publish = null;
+            String callbackField = "";
+            int candidates = 0;
             for (Class<?> c = service.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
                 for (Field field : c.getDeclaredFields()) {
                     if (Modifier.isStatic(field.getModifiers())) continue;
                     field.setAccessible(true);
                     Object helper = field.get(service);
                     if (helper == null) continue;
-                    // 必须命中原厂服务的内部回调（np.g$a.c）直接写 HdStatusBean 缓存；
-                    // 不能选到 np.b.d(String, e)，那是再发一条 MBB changeHdSwitch 命令（极昼D）。
-                    boolean innerCallback = helper.getClass().getEnclosingClass() == service.getClass();
-                    Method publish = findPublishMethod(helper.getClass(), hdServiceEnumClass, innerCallback);
-                    if (publish == null) continue;
-                    publish.setAccessible(true);
-                    publish.invoke(helper, mac, value);
-                    log("stage=smart_audio_quality event=service_cache_publish preferred="
-                            + preferred + " addr=" + mac + " helper=" + helper.getClass().getName());
-                    return;
+                    // 只接受原厂服务的内部回调类（np.g$a.c）：它直接写 HdStatusBean 缓存；
+                    // np.b.d(String, e) 是再发一条 MBB changeHdSwitch 命令，绝不能误选（极昼D）。
+                    if (helper.getClass().getEnclosingClass() != service.getClass()) continue;
+                    Method method = findPublishMethod(helper.getClass(), hdServiceEnumClass);
+                    if (method == null) continue;
+                    candidates++;
+                    callback = helper;
+                    publish = method;
+                    callbackField = c.getSimpleName() + "." + field.getName();
                 }
             }
-            log("stage=smart_audio_quality event=service_cache_publish_failed reason=no_callback addr=" + mac);
+            if (candidates != 1 || callback == null || publish == null) {
+                log("stage=smart_audio_quality event=service_cache_publish_failed reason="
+                        + (candidates == 0 ? "no_inner_callback" : "ambiguous_inner_callback")
+                        + " n=" + candidates + " addr=" + mac);
+                return;
+            }
+            publish.setAccessible(true);
+            publish.invoke(callback, mac, value);
+            log("stage=smart_audio_quality event=service_cache_publish preferred="
+                    + preferred + " addr=" + mac + " helper=" + callback.getClass().getName()
+                    + " field=" + callbackField);
         } catch (Throwable error) {
             log("stage=smart_audio_quality event=service_cache_publish_failed error=" + error);
         }
@@ -763,12 +794,8 @@ final class HvsSmartAudioQualityHooks {
         return null;
     }
 
-    private static Method findPublishMethod(Class<?> helperClass, Class<?> enumClass,
-            boolean innerCallback) {
-        if (enumClass == null) return null;
-        Method named = findMethodDeep(helperClass, "c", String.class, enumClass);
-        if (named != null && named.getReturnType() == void.class) return named;
-        if (!innerCallback) return null;
+    private static Method findPublishMethod(Class<?> helperClass, Class<?> enumClass) {
+        if (helperClass == null || enumClass == null) return null;
         List<Method> matches = new ArrayList<>();
         for (Class<?> c = helperClass; c != null && c != Object.class; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
@@ -778,9 +805,31 @@ final class HvsSmartAudioQualityHooks {
                     matches.add(m);
                 }
             }
-            if (matches.size() > 1) break;
         }
-        return matches.size() == 1 ? matches.get(0) : null;
+        if (matches.size() == 1) return matches.get(0);
+        if (matches.size() > 1) {
+            Method named = null;
+            int namedCount = 0;
+            for (Method m : matches) {
+                if ("c".equals(m.getName())) {
+                    named = m;
+                    namedCount++;
+                }
+            }
+            if (namedCount == 1) return named;
+        }
+        return null;
+    }
+
+    private static boolean hasEnumConstant(Class<?> enumClass, String name) {
+        if (enumClass == null || name == null) return false;
+        try {
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Enum value = Enum.valueOf((Class<? extends Enum>) enumClass, name);
+            return value != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isQualityFirstEnum(Object value) {

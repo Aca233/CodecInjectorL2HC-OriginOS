@@ -95,7 +95,9 @@ final class HvsSmartAudioReflect {
                 Object value = getMode.invoke(arg);
                 if (value instanceof Integer) return (Integer) value;
             }
-            if (arg instanceof Enum) return ((Enum<?>) arg).ordinal();
+            // 不按 Enum.ordinal() 兜底：房间枚举的 ordinal（1..4）与 mode（0..3）差一，
+            // 缺 getMode() 时必须 fail-closed，避免把房间模式映射错位（极昼D）。
+            return -1;
         } catch (Throwable error) {
             log("stage=smart_audio_spatial event=mode_arg_failed error=" + error);
         }
