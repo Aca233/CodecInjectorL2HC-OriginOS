@@ -25,12 +25,12 @@ public class HvsSppRouterTest {
         assertTrue(r.isOwned());
         assertTrue(r.isProxyReady());
         assertEquals(7L, r.epoch());
-        clock.now = 5999L;
+        clock.now = HvsSppRouter.OWNER_TIMEOUT_MS - 1L;
         assertTrue(r.isOwned());
-        clock.now = 6000L;
+        clock.now = HvsSppRouter.OWNER_TIMEOUT_MS;
         assertFalse(r.isOwned());
         assertFalse(r.isProxyReady());
-        clock.now = 6001L;
+        clock.now = HvsSppRouter.OWNER_TIMEOUT_MS + 1L;
         HvsSppRouter.OwnerUpdate again = r.onHeartbeat(true, 8L);
         assertFalse(again.wasOwned);
         assertTrue(again.newSession);
@@ -78,7 +78,7 @@ public class HvsSppRouterTest {
         r.onHeartbeat(true, 1L);
         HvsSppRouter.ProxyTx tx = r.beginTx();
         assertNotNull(tx);
-        clock.now = 7000L;
+        clock.now = HvsSppRouter.OWNER_TIMEOUT_MS + 1000L;
         assertFalse(r.isOwned());
         r.onHeartbeat(true, 2L);
         HvsSppRouter.ProxyTx next = r.beginTx();

@@ -12,8 +12,12 @@ public final class HvsSppRouter {
         long elapsedRealtime();
     }
 
-    /** SmartAudio 心跳超时：超过该时间未收到心跳即视为进程不在了，回退 MBB。 */
-    public static final long OWNER_TIMEOUT_MS = 6000L;
+    /**
+     * SmartAudio 心跳超时：超过该时间未收到心跳即视为进程不在了，回退 MBB。
+     * 心跳周期为 5s；留 3 个周期余量，避免 SmartAudio/蓝牙任一主线程短暂卡顿
+     * 超过 1s 就误判 owner 过期，来回抢 SPP（极昼D）。
+     */
+    public static final long OWNER_TIMEOUT_MS = 15000L;
 
     public static final class OwnerUpdate {
         public final boolean wasOwned;

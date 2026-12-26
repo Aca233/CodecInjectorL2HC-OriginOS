@@ -348,7 +348,7 @@ public final class L2hcMbbSpatial {
     }
 
     /**
-     * SmartAudio 桥接每约 1 秒发来的心跳；首次进入/SPP 就绪变化时让出独占 SPP 会话。
+     * SmartAudio 桥接每 5 秒发来的心跳；首次进入/SPP 就绪变化时让出独占 SPP 会话。
      * HVS-Q1：让权后仍由本实例持有唯一状态机，指令经代理广播下发（极昼D）。
      */
     public void onSmartAudioHeartbeat(boolean sppReady, long proxyEpoch, String proxyMac) {

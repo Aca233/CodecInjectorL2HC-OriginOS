@@ -14,6 +14,8 @@ import android.util.Log;
 import io.github.libxposed.api.XposedInterface;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 开发者选项里的「L2HC 播放质量」，与其它 codec 的质量项并列。选择通过广播
@@ -36,6 +38,7 @@ final class L2hcSettingsQualityBridge {
     private static final String TAG = "CodecInjectorSettings";
     private static final String KEY = "bluetooth_a2dp_l2hc_bitrate_mode";
     private static final String LDAC_KEY = "bluetooth_select_a2dp_ldac_playback_quality";
+    private static final String SSC_KEY = "bluetooth_a2dp_ssc_bitrate_mode";
     private static final String CATEGORY_KEY = "debug_networking_category";
     private static final String CODEC_CONTROLLER =
             "com.android.settings.development.BluetoothAudioCodecPreferenceController";
@@ -88,7 +91,7 @@ final class L2hcSettingsQualityBridge {
         Handler handler = new Handler(Looper.getMainLooper());
         Runnable task = () -> {
             try {
-                ensure(screen, loader);
+                ensure(screen, loader, 3);
             } catch (Throwable error) {
                 if (attempt < 5) schedule(screen, loader, attempt + 1);
                 else Log.e(TAG, "stage=l2hc_settings_quality event=insert_failed attempts=6 error=" + error);
@@ -98,44 +101,103 @@ final class L2hcSettingsQualityBridge {
         else handler.postDelayed(task, 50L);
     }
 
-    private static void ensure(Object screen, ClassLoader loader) throws ReflectiveOperationException {
+    private static void ensure(Object screen, ClassLoader loader, int sscFollowUps)
+            throws ReflectiveOperationException {
         Method find = screen.getClass().getMethod("findPreference", CharSequence.class);
         Object existing = find.invoke(screen, KEY);
         Context context = (Context) screen.getClass().getMethod("getContext").invoke(screen);
         registerReceiver(context);
 
-        // 只用稳定 key LDAC 计算本项 order，不读取 SSC 项、不依赖它先安装：
-        // SSC bridge 会把兄弟项重排为 i*2，并把自身放在 LDAC 的 +1；
-        // L2HC 固定放在 LDAC+2，因此无论谁先插入，最终都排在 SSC 之后且不改
-        // 动任何现有兄弟项的 order（极昼D）。
+        // SSC bridge 首次插入时会把分组内所有兄弟项（包括本项）重排为 i*2，并把自身
+        // 放在 LDAC 的 +1；如果本项先插入，会被它挤到分组末尾；如果本项后插入，
+        // 直接取 LDAC+2 又会和下一个原兄弟项同 order。因此这里统一重排整个分组：
+        // 保持其它项相对顺序不变，把本项严格放在 SSC（缺失时 LDAC）之后（极昼D）。
         Object ldac = find.invoke(screen, LDAC_KEY);
         Object group = find.invoke(screen, CATEGORY_KEY);
         if (ldac == null || group == null) {
             throw new IllegalStateException("ldac_or_category_missing ldac="
                     + (ldac != null) + " group=" + (group != null));
         }
-        int order = ((Number) ldac.getClass().getMethod("getOrder").invoke(ldac)).intValue() + 2;
+        Object ssc = find.invoke(screen, SSC_KEY);
 
-        if (existing != null) {
-            // 旧版本可能把我们留在顶部并留下过期 order。每次页面重建都
-            // 重新锚定，让 OTA 升级后的位置自愈。
-            existing.getClass().getMethod("setOrder", int.class).invoke(existing, order);
-            bind(existing, loader);
-            return;
+        Object target = existing;
+        boolean created = false;
+        if (target == null) {
+            Class<?> dropdown = Class.forName(DROPDOWN, false, loader);
+            target = dropdown.getConstructor(Context.class).newInstance(context);
+            Class<?> c = target.getClass();
+            c.getMethod("setKey", String.class).invoke(target, KEY);
+            c.getMethod("setTitle", CharSequence.class).invoke(target, "蓝牙音频 L2HC 编解码器：播放质量");
+            c.getMethod("setPersistent", boolean.class).invoke(target, false);
+            c.getMethod("setEntryValues", CharSequence[].class)
+                    .invoke(target, (Object) new CharSequence[] {"0", "1", "2", "3", "4"});
+            Class<?> preferenceClass = Class.forName("androidx.preference.Preference", false, loader);
+            group.getClass().getMethod("addPreference", preferenceClass).invoke(group, target);
+            created = true;
         }
-        Class<?> dropdown = Class.forName(DROPDOWN, false, loader);
-        Object created = dropdown.getConstructor(Context.class).newInstance(context);
-        Class<?> c = created.getClass();
-        c.getMethod("setKey", String.class).invoke(created, KEY);
-        c.getMethod("setTitle", CharSequence.class).invoke(created, "蓝牙音频 L2HC 编解码器：播放质量");
-        c.getMethod("setPersistent", boolean.class).invoke(created, false);
-        c.getMethod("setEntryValues", CharSequence[].class)
-                .invoke(created, (Object) new CharSequence[] {"0", "1", "2", "3", "4"});
-        Class<?> preferenceClass = Class.forName("androidx.preference.Preference", false, loader);
-        group.getClass().getMethod("addPreference", preferenceClass).invoke(group, created);
-        c.getMethod("setOrder", int.class).invoke(created, order);
-        bind(created, loader);
-        Log.w(TAG, "stage=l2hc_settings_quality event=inserted order=" + order);
+
+        int order = placeAfter(group, target, ssc, ldac);
+        bind(target, loader);
+        Log.w(TAG, "stage=l2hc_settings_quality event=" + (created ? "inserted" : "reanchored")
+                + " order=" + order + " anchor=" + (ssc != null ? "ssc" : "ldac"));
+        if (ssc == null && sscFollowUps > 0) {
+            // SSC bridge 可能在本次 ensure 之后才插入并重排分组；稍后重锚自愈。
+            scheduleReanchor(screen, loader, sscFollowUps - 1);
+        }
+    }
+
+    private static void scheduleReanchor(Object screen, ClassLoader loader, int remaining) {
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                ensure(screen, loader, remaining);
+            } catch (Throwable error) {
+                Log.w(TAG, "stage=l2hc_settings_quality event=reanchor_failed error=" + error);
+            }
+        }, 120L);
+    }
+
+    private static int placeAfter(Object group, Object target, Object ssc, Object ldac)
+            throws ReflectiveOperationException {
+        Class<?> groupClass = group.getClass();
+        int count = ((Number) groupClass.getMethod("getPreferenceCount").invoke(group)).intValue();
+        Method getPreference = groupClass.getMethod("getPreference", int.class);
+        List<Object> siblings = new ArrayList<>(count);
+        boolean sscPresent = false;
+        boolean ldacPresent = false;
+        for (int i = 0; i < count; ++i) {
+            Object child = getPreference.invoke(group, i);
+            if (child == target) continue;
+            siblings.add(child);
+            if (ssc != null && child == ssc) sscPresent = true;
+            if (child == ldac) ldacPresent = true;
+        }
+        Object anchor = sscPresent ? ssc : (ldacPresent ? ldac : null);
+        if (anchor == null) throw new IllegalStateException("anchor_missing");
+        siblings.sort((a, b) -> {
+            try {
+                int oa = ((Number) a.getClass().getMethod("getOrder").invoke(a)).intValue();
+                int ob = ((Number) b.getClass().getMethod("getOrder").invoke(b)).intValue();
+                return Integer.compare(oa, ob);
+            } catch (ReflectiveOperationException error) {
+                throw new IllegalStateException(error);
+            }
+        });
+        int cursor = 0;
+        int targetOrder = -1;
+        for (Object child : siblings) {
+            setOrder(child, cursor);
+            if (child == anchor) {
+                targetOrder = cursor + 1;
+                setOrder(target, targetOrder);
+            }
+            cursor += 2;
+        }
+        if (targetOrder < 0) throw new IllegalStateException("anchor_order_missing");
+        return targetOrder;
+    }
+
+    private static void setOrder(Object preference, int order) throws ReflectiveOperationException {
+        preference.getClass().getMethod("setOrder", int.class).invoke(preference, order);
     }
 
     private static void bind(Object target, ClassLoader loader) throws ReflectiveOperationException {
