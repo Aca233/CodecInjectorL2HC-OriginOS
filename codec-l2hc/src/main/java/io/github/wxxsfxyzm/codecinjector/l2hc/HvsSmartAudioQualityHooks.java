@@ -123,18 +123,59 @@ final class HvsSmartAudioQualityHooks {
                         Object card = chain.getThisObject();
                         dualConnectCardRef = new WeakReference<>(card);
                         String mac = currentCardMac(card);
-                        if (isHvsQualityLocked(mac) && !isDualConnectChecked(card)) {
+                        boolean locked = isHvsQualityLocked(mac);
+                        boolean checked = isDualConnectChecked(card);
+                        if (locked && !checked) {
                             log("stage=smart_audio_quality event=dual_click_block addr=" + mac
                                     + " hvs_locked=1");
                             notifyHvsQualityLocked("dual");
                             refreshDualConnectCard(false);
                             return null;
                         }
+                        log("stage=smart_audio_quality event=dual_click_pass addr=" + mac
+                                + " checked=" + checked + " hvs_locked=" + locked);
                         return chain.proceed();
                     });
             log("stage=smart_audio_quality event=dual_click_hook");
         } else {
             log("stage=smart_audio_quality event=dual_click_hook_failed reason=no_click");
+        }
+        // 原厂反向互斥依赖 SmartHdView.isShowDialog=true 才查询双连接状态并弹 q5 确认框；
+        // 部分情况下 Bundle 标志没有落到 SmartHdView 字段，导致点“声音质量优先”直接下发
+        // QUALITY_FIRST，与已开启的双连接共存。这里在 SmartHdRepository.Rh 入口补强：
+        // 仅当用户开启声音质量优先且原厂传 false 时，以 true 调原厂方法，仍走原厂查询/弹窗/关闭
+        // 双连接流程，不自写弹窗（极昼D）。
+        Method smartHdClick = single(bridge, MethodMatcher.create()
+                .usingStrings("click SmartHdView setCodec isOpen %s isShowDialog %s ")
+                .returnType("void")
+                .paramTypes("java.lang.String", "boolean", "boolean"), loader, "smart_hd_click");
+        if (smartHdClick == null) {
+            try {
+                Method legacy = loader.loadClass("op.i").getDeclaredMethod(
+                        "Rh", String.class, boolean.class, boolean.class);
+                if (legacy != null && legacy.getReturnType() == void.class) smartHdClick = legacy;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (smartHdClick != null) {
+            xposed.hook(smartHdClick).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        String mac = (String) chain.getArg(0);
+                        boolean isOpen = Boolean.TRUE.equals(chain.getArg(1));
+                        boolean isShowDialog = Boolean.TRUE.equals(chain.getArg(2));
+                        if (isOpen && !isShowDialog) {
+                            log("stage=smart_audio_quality event=click_force_mutex isOpen=true"
+                                    + " addr=" + mac);
+                            return chain.proceedWith(chain.getThisObject(),
+                                    new Object[]{mac, Boolean.TRUE, Boolean.TRUE});
+                        }
+                        log("stage=smart_audio_quality event=click isOpen=" + isOpen
+                                + " isShowDialog=" + isShowDialog + " addr=" + mac);
+                        return chain.proceed();
+                    });
+            log("stage=smart_audio_quality event=click_hook method=" + describe(smartHdClick));
+        } else {
+            log("stage=smart_audio_quality event=click_hook_failed reason=no_click_method");
         }
         // 1) 内联“音质偏好”卡片：即使 ConfigBean 为空被原逻辑整体隐藏，也强制显示并
         //    初始化子 SmartHdView（sound_smart_hd）。
