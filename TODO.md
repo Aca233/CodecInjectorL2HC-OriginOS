@@ -20,6 +20,7 @@
 - [x] **验证** — `:app:assembleDebug` 成功；`:codec-l2hc:testDebugUnitTest` 与 `:core:testDebugUnitTest` 通过。
 - [x] **第三轮代码审查修复（极昼D）** — 去除智慧音频路径固定混淆类名（`q9.b`、`lg.k`、`fg.a`、`xf.a`、`bc.a`、`ed.a`），改为 DexKit 日志字符串锚点/接口契约定位并 fail-closed；`SmartHdView` 状态回调改为 `u4/A1/h2` 字符串锚定 + `e1` 签名唯一消歧，`AtomicInteger` 与质量 presenter 字段要求唯一匹配；`HvsLinkGuard` 动态解析 HidHostService 的 InputDevice Map 字段并删除 `kInPlaceCodecSwitch=false` 死代码；卡片注入节流改为按分组对象；双连接查询加在途防重入、3 秒超时并重试一次后再降级关闭。
 - [x] **验证（第三轮）** — `:app:assembleDebug` 成功；`:codec-l2hc:testDebugUnitTest` 与 `:core:testDebugUnitTest` 通过；SSC/AAC-ELD 无设备仅静态与构建检查。
+- [x] **第三轮真机回归修复（极昼D）** — 现场日志显示 DexKit `cancelLogCollect success = %s` 锚点命中的是 `q9.b$g1` 内部类而非 MBB 管理器 `q9.b`，导致 `dual_ensure_status` 恒 `-1`、`disableDualConnect` 静默退出；已改为沿 `getEnclosingClass()` 取最外层类。`SmartHdView` 的 `AtomicInteger` 字段匹配误把超类静态字段算入导致 `field_type_ambiguous n=2`，已改为跳过 static 并优先取最具体声明类的唯一实例字段。
 ---
 
 ## 合 main 前最终审查待办（2026-12-25，space @ 18f33e7，极昼D）

@@ -524,16 +524,20 @@ final class HvsSmartAudioQualityHooks {
     }
 
     private static Field findUniqueFieldOfType(Class<?> cls, Class<?> type) {
-        List<Field> matches = new ArrayList<>();
+        // 只看实例字段，并优先取最具体声明类：View 等超类里有静态 AtomicInteger，
+        // 不能被算进来（否则真实设备上会误报 field_type_ambiguous，极昼D）。
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            List<Field> matches = new ArrayList<>();
             for (Field field : c.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
                 if (field.getType() == type) matches.add(field);
             }
-        }
-        if (matches.size() == 1) return matches.get(0);
-        if (matches.size() > 1) {
-            log("stage=smart_audio_quality event=field_type_ambiguous class="
-                    + cls.getName() + " type=" + type.getSimpleName() + " n=" + matches.size());
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) {
+                log("stage=smart_audio_quality event=field_type_ambiguous class="
+                        + cls.getName() + " type=" + type.getSimpleName() + " n=" + matches.size());
+                return null;
+            }
         }
         return null;
     }

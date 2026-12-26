@@ -38,17 +38,24 @@ final class HvsSmartAudioEarbudQuality {
             Method managerAnchor = single(bridge, MethodMatcher.create()
                     .usingStrings("cancelLogCollect success = %s")
                     .returnType("void"), loader, "mbb_manager_anchor");
-            if (managerAnchor != null) mbbManagerClass = managerAnchor.getDeclaringClass();
+            // 该字符串在内部类 q9.b$g1 的回调里；MBB 管理器是外层类 q9.b，
+            // 不能直接把 anchor 的 declaringClass 当成管理器（极昼D）。
+            if (managerAnchor != null) mbbManagerClass = outermostEnclosing(managerAnchor.getDeclaringClass());
             Method pairedAnchor = single(bridge, MethodMatcher.create()
                     .usingStrings("refreshPrimaryList -> %s")
                     .returnType("void"), loader, "paired_devices_anchor");
-            if (pairedAnchor != null) pairedDevicesClass = pairedAnchor.getDeclaringClass();
+            if (pairedAnchor != null) pairedDevicesClass = outermostEnclosing(pairedAnchor.getDeclaringClass());
             HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=earbud_reflect_lookup"
                     + " manager=" + (mbbManagerClass == null ? "null" : mbbManagerClass.getName())
                     + " paired=" + (pairedDevicesClass == null ? "null" : pairedDevicesClass.getName()));
         } catch (Throwable error) {
             HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=earbud_reflect_lookup_failed error=" + error);
         }
+    }
+
+    private static Class<?> outermostEnclosing(Class<?> cls) {
+        while (cls != null && cls.getEnclosingClass() != null) cls = cls.getEnclosingClass();
+        return cls;
     }
 
     /**
