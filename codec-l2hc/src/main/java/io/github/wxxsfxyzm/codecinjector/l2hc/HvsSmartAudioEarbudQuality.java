@@ -7,12 +7,17 @@ import android.os.SystemClock;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
+import org.luckypray.dexkit.DexKitBridge;
+import org.luckypray.dexkit.query.matchers.MethodMatcher;
 
 import static io.github.wxxsfxyzm.codecinjector.l2hc.HvsSmartAudioReflect.findMethodDeep;
+import static io.github.wxxsfxyzm.codecinjector.l2hc.HvsSmartAudioReflect.single;
 
 /**
  * 通过智慧音频原厂 MBB 命令把“声音质量优先 / 连接质量优先”设置真正下发到耳机。
@@ -22,6 +27,28 @@ import static io.github.wxxsfxyzm.codecinjector.l2hc.HvsSmartAudioReflect.findMe
  */
 final class HvsSmartAudioEarbudQuality {
     private HvsSmartAudioEarbudQuality() {
+    }
+
+    private static volatile Class<?> mbbManagerClass;
+    private static volatile Class<?> pairedDevicesClass;
+
+    /** 通过 DexKit 日志字符串锚点解析 MBB / PairedDevicesManager 类，避免固定混淆类名。 */
+    static void install(DexKitBridge bridge, ClassLoader loader) {
+        try {
+            Method managerAnchor = single(bridge, MethodMatcher.create()
+                    .usingStrings("cancelLogCollect success = %s")
+                    .returnType("void"), loader, "mbb_manager_anchor");
+            if (managerAnchor != null) mbbManagerClass = managerAnchor.getDeclaringClass();
+            Method pairedAnchor = single(bridge, MethodMatcher.create()
+                    .usingStrings("refreshPrimaryList -> %s")
+                    .returnType("void"), loader, "paired_devices_anchor");
+            if (pairedAnchor != null) pairedDevicesClass = pairedAnchor.getDeclaringClass();
+            HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=earbud_reflect_lookup"
+                    + " manager=" + (mbbManagerClass == null ? "null" : mbbManagerClass.getName())
+                    + " paired=" + (pairedDevicesClass == null ? "null" : pairedDevicesClass.getName()));
+        } catch (Throwable error) {
+            HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=earbud_reflect_lookup_failed error=" + error);
+        }
     }
 
     /**
@@ -40,8 +67,13 @@ final class HvsSmartAudioEarbudQuality {
         try {
             ClassLoader loader = HuaweiSmartAudioBridge.appLoader;
             if (loader == null) loader = HvsSmartAudioEarbudQuality.class.getClassLoader();
-            Class<?> managerClass = Class.forName("q9.b", false, loader);
-            Method v = findStaticNoArg(managerClass, "v");
+            Class<?> managerClass = mbbManagerClass;
+            if (managerClass == null) {
+                HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=earbud_set_failed"
+                        + " reason=no_mbb_manager");
+                return false;
+            }
+            Method v = findSingletonMethod(managerClass);
             if (v == null) {
                 HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=earbud_set_failed"
                         + " reason=no_singleton");
@@ -54,9 +86,7 @@ final class HvsSmartAudioEarbudQuality {
                         + " reason=null_manager");
                 return false;
             }
-            Class<?> listenerClass = Class.forName(
-                    "com.huawei.audiodevicekit.audiobluetooth.layer.data.entity.IRspListener",
-                    false, loader);
+            Class<?> listenerClass = resolveListenerClass(loader);
             Object listener = Proxy.newProxyInstance(loader, new Class<?>[]{listenerClass},
                     (proxy, method, args) -> {
                         if ("toString".equals(method.getName())) {
@@ -73,8 +103,13 @@ final class HvsSmartAudioEarbudQuality {
                                 + " argc=" + (args == null ? 0 : args.length));
                         return null;
                     });
-            Method c1 = managerClass.getDeclaredMethod(
-                    "c1", String.class, listenerClass, int.class);
+            Method c1 = resolveVoidMethod(managerClass, "c1",
+                    String.class, listenerClass, int.class);
+            if (c1 == null) {
+                HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=earbud_set_failed"
+                        + " reason=no_set_method");
+                return false;
+            }
             c1.setAccessible(true);
             int value = preferred ? 1 : 0;
             c1.invoke(manager, addr, listener, value);
@@ -90,10 +125,14 @@ final class HvsSmartAudioEarbudQuality {
     }
 
     private static final Map<String, Long> lastEnsureDualAt = new ConcurrentHashMap<>();
+    private static final Map<String, Boolean> dualEnsureInFlight = new ConcurrentHashMap<>();
+    private static final int DUAL_QUERY_ATTEMPTS = 2;
+    private static final long DUAL_QUERY_TIMEOUT_MS = 3000L;
 
     /**
      * HVS 开启会自动切到声音质量优先；若此时原厂“音频连接自动切换/多设备连接”仍为开，
-     * 通过原厂 q9.b.v().u0 查询并 Y0(false) 关闭，保持与原厂质量优先互斥一致（极昼D）。
+     * 通过原厂 MbbCmd 查询并关闭，保持与原厂质量优先互斥一致（极昼D）。
+     * 同一设备查询防重入，单次查询 3 秒超时并重试一次，避免 MBB 偶发慢回包时过早关闭双连接。
      */
     static void ensureDualConnectOff(String mac, String reason) {
         String addr = HuaweiSmartAudioBridge.normalizeMac(mac);
@@ -102,26 +141,52 @@ final class HvsSmartAudioEarbudQuality {
         long now = SystemClock.elapsedRealtime();
         Long prev = lastEnsureDualAt.put(addr, now);
         if (prev != null && now - prev < 1500L) return;
+        if (dualEnsureInFlight.putIfAbsent(addr, Boolean.TRUE) != null) {
+            HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_skip"
+                    + " reason=in_flight addr=" + addr);
+            return;
+        }
         final String target = addr;
         HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_start"
                 + " reason=" + reason + " addr=" + target);
-        final AtomicBoolean settled = new AtomicBoolean(false);
+        queryDualWithRetry(target, reason, 1);
+    }
+
+    private static void queryDualWithRetry(final String addr, final String reason, final int attempt) {
         final Handler handler = new Handler(Looper.getMainLooper());
+        final AtomicBoolean settled = new AtomicBoolean(false);
         final Runnable timeout = () -> {
             if (!settled.compareAndSet(false, true)) return;
+            if (attempt < DUAL_QUERY_ATTEMPTS) {
+                HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_timeout_retry"
+                        + " reason=" + reason + " addr=" + addr + " attempt=" + attempt);
+                queryDualWithRetry(addr, reason, attempt + 1);
+                return;
+            }
+            dualEnsureInFlight.remove(addr);
             HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_timeout"
-                    + " reason=" + reason + " addr=" + target);
-            // 查询无回调时按失败处理，与原厂互斥要求保持一致，避免多设备连接一直保持开启。
-            disableDualConnect(target, reason + "_timeout");
+                    + " reason=" + reason + " addr=" + addr + " attempts=" + attempt);
+            disableDualConnect(addr, reason + "_timeout");
         };
-        handler.postDelayed(timeout, 2000L);
-        queryDoubleConnect(target, status -> {
+        handler.postDelayed(timeout, DUAL_QUERY_TIMEOUT_MS);
+        queryDoubleConnect(addr, status -> {
             if (!settled.compareAndSet(false, true)) return;
             handler.removeCallbacks(timeout);
             HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=dual_ensure_status"
-                    + " status=" + status + " reason=" + reason + " addr=" + target);
-            if (status == 1 || status < 0) {
-                disableDualConnect(target, reason);
+                    + " status=" + status + " attempt=" + attempt
+                    + " reason=" + reason + " addr=" + addr);
+            if (status == 1) {
+                dualEnsureInFlight.remove(addr);
+                disableDualConnect(addr, reason);
+            } else if (status < 0) {
+                if (attempt < DUAL_QUERY_ATTEMPTS) {
+                    queryDualWithRetry(addr, reason, attempt + 1);
+                } else {
+                    dualEnsureInFlight.remove(addr);
+                    disableDualConnect(addr, reason + "_query_failed");
+                }
+            } else {
+                dualEnsureInFlight.remove(addr);
             }
         });
     }
@@ -130,8 +195,12 @@ final class HvsSmartAudioEarbudQuality {
         try {
             ClassLoader loader = HuaweiSmartAudioBridge.appLoader;
             if (loader == null) loader = HvsSmartAudioEarbudQuality.class.getClassLoader();
-            Class<?> managerClass = Class.forName("q9.b", false, loader);
-            Method v = findStaticNoArg(managerClass, "v");
+            Class<?> managerClass = mbbManagerClass;
+            if (managerClass == null) {
+                postMain(() -> callback.accept(-1));
+                return;
+            }
+            Method v = findSingletonMethod(managerClass);
             if (v == null) {
                 postMain(() -> callback.accept(-1));
                 return;
@@ -165,7 +234,7 @@ final class HvsSmartAudioEarbudQuality {
                         postMain(() -> callback.accept(value));
                         return null;
                     });
-            Method u0 = findMethodDeep(manager.getClass(), "u0", String.class, listenerClass);
+            Method u0 = resolveVoidMethod(manager.getClass(), "u0", String.class, listenerClass);
             if (u0 == null) {
                 postMain(() -> callback.accept(-1));
                 return;
@@ -198,8 +267,9 @@ final class HvsSmartAudioEarbudQuality {
         try {
             ClassLoader loader = HuaweiSmartAudioBridge.appLoader;
             if (loader == null) loader = HvsSmartAudioEarbudQuality.class.getClassLoader();
-            Class<?> managerClass = Class.forName("q9.b", false, loader);
-            Method v = findStaticNoArg(managerClass, "v");
+            Class<?> managerClass = mbbManagerClass;
+            if (managerClass == null) return;
+            Method v = findSingletonMethod(managerClass);
             if (v == null) return;
             v.setAccessible(true);
             Object manager = v.invoke(null);
@@ -224,7 +294,7 @@ final class HvsSmartAudioEarbudQuality {
                         }
                         return null;
                     });
-            Method y0 = findMethodDeep(manager.getClass(), "Y0",
+            Method y0 = resolveVoidMethod(manager.getClass(), "Y0",
                     String.class, listenerClass, boolean.class);
             if (y0 == null) return;
             y0.setAccessible(true);
@@ -239,15 +309,14 @@ final class HvsSmartAudioEarbudQuality {
 
     private static void updateDualConnectCache(String mac, boolean enabled) {
         try {
-            ClassLoader loader = HuaweiSmartAudioBridge.appLoader;
-            if (loader == null) loader = HvsSmartAudioEarbudQuality.class.getClassLoader();
-            Class<?> holderClass = Class.forName("lg.k", false, loader);
-            Method w = findMethodDeep(holderClass, "w", String.class);
+            Class<?> holderClass = pairedDevicesClass;
+            if (holderClass == null) return;
+            Method w = resolveStaticStringHolder(holderClass);
             if (w == null) return;
             w.setAccessible(true);
             Object holder = w.invoke(null, mac);
             if (holder == null) return;
-            Method e0 = findMethodDeep(holder.getClass(), "e0", boolean.class);
+            Method e0 = resolveVoidMethod(holder.getClass(), "e0", boolean.class);
             if (e0 == null) return;
             e0.setAccessible(true);
             e0.invoke(holder, enabled);
@@ -278,5 +347,59 @@ final class HvsSmartAudioEarbudQuality {
             }
         }
         return null;
+    }
+
+    private static Method findSingletonMethod(Class<?> managerClass) {
+        Method named = findStaticNoArg(managerClass, "v");
+        if (named != null) return named;
+        List<Method> matches = new ArrayList<>();
+        for (Class<?> c = managerClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                if (m.getParameterTypes().length != 0) continue;
+                if (!managerClass.isAssignableFrom(m.getReturnType())) continue;
+                matches.add(m);
+            }
+        }
+        return matches.size() == 1 ? matches.get(0) : null;
+    }
+
+    private static Method resolveVoidMethod(Class<?> cls, String name, Class<?>... params) {
+        Method named = findMethodDeep(cls, name, params);
+        if (named != null && named.getReturnType() == void.class) return named;
+        List<Method> matches = new ArrayList<>();
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (m.getReturnType() != void.class) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length != params.length) continue;
+                boolean same = true;
+                for (int i = 0; i < ps.length; i++) {
+                    if (ps[i] != params[i]) { same = false; break; }
+                }
+                if (same) matches.add(m);
+            }
+        }
+        if (matches.size() == 1) return matches.get(0);
+        HuaweiSmartAudioBridge.log("stage=smart_audio_quality event=method_resolve_failed"
+                + " class=" + cls.getName() + " name=" + name + " matches=" + matches.size());
+        return null;
+    }
+
+    private static Method resolveStaticStringHolder(Class<?> holderClass) {
+        Method named = findMethodDeep(holderClass, "w", String.class);
+        if (named != null && Modifier.isStatic(named.getModifiers())) return named;
+        List<Method> matches = new ArrayList<>();
+        for (Class<?> c = holderClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 1 && ps[0] == String.class
+                        && holderClass.isAssignableFrom(m.getReturnType())) {
+                    matches.add(m);
+                }
+            }
+        }
+        return matches.size() == 1 ? matches.get(0) : null;
     }
 }

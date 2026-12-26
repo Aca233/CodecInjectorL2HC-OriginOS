@@ -319,40 +319,28 @@ public final class HuaweiSmartAudioBridge {
         return target != null && normalized != null && target.equalsIgnoreCase(normalized);
     }
 
-    /** 当前 SmartAudio 页面/活动设备 MAC：优先 ed.a.f1()，回退已记录的 SpatialAudioWidget。 */
+    /** 当前 SmartAudio 页面/活动设备 MAC：只从已 hook 的原厂视图对象读取，不再依赖固定混淆类名。 */
     static String currentSmartAudioMac() {
+        Object smartHd = smartHdViewRef != null ? smartHdViewRef.get() : null;
+        String fromSmartHd = deviceMacFromObject(smartHd);
+        if (fromSmartHd != null) return fromSmartHd;
+        Object widget = spatialWidgetRef != null ? spatialWidgetRef.get() : null;
+        String fromWidget = deviceMacFromObject(widget);
+        if (fromWidget != null) return fromWidget;
+        return null;
+    }
+
+    private static String deviceMacFromObject(Object owner) {
+        if (owner == null) return null;
         try {
-            ClassLoader loader = appLoader;
-            if (loader != null) {
-                Class<?> deviceClass = Class.forName("ed.a", false, loader);
-                Class<?> pluginClass = Class.forName(
-                        "com.huawei.audiodevicekit.kitutils.plugin.Plugin", false, loader);
-                Method get = pluginClass.getDeclaredMethod("get", Class.class);
-                get.setAccessible(true);
-                Object device = get.invoke(null, deviceClass);
-                if (device != null) {
-                    Method f1 = deviceClass.getDeclaredMethod("f1");
-                    f1.setAccessible(true);
-                    Object mac = f1.invoke(device);
-                    String normalized = normalizeMac(mac instanceof String ? (String) mac : null);
-                    if (normalized != null) return normalized;
-                }
+            Method mac = HvsSmartAudioReflect.findMethodDeep(
+                    owner.getClass(), "getCurrentDeviceMac");
+            if (mac != null) {
+                mac.setAccessible(true);
+                Object value = mac.invoke(owner);
+                return normalizeMac(value instanceof String ? (String) value : null);
             }
         } catch (Throwable ignored) {
-        }
-        Object widget = spatialWidgetRef != null ? spatialWidgetRef.get() : null;
-        if (widget != null) {
-            try {
-                Method mac = HvsSmartAudioReflect.findMethodDeep(
-                        widget.getClass(), "getCurrentDeviceMac");
-                if (mac != null) {
-                    mac.setAccessible(true);
-                    Object value = mac.invoke(widget);
-                    String normalized = normalizeMac(value instanceof String ? (String) value : null);
-                    if (normalized != null) return normalized;
-                }
-            } catch (Throwable ignored) {
-            }
         }
         return null;
     }

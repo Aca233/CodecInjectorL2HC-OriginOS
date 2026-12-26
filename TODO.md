@@ -18,6 +18,8 @@
 - [x] **版本号对齐上游** — `1.0.7 / 132`。
 - [x] **第二轮代码审查修复（极昼D）** — 修复目标清空后被旧 `hvsTargetAddr` 回退残留；`syncPreferredCodec` 已登记目标时严格只处理目标，避免误切第二副 FreeClip；`route_generic_encoder` 只让声明 `needs_start_handle_fix` 的 L2HC 走插件 encoder，SSC/AAC-ELD 回退原 dispatcher；`route_start_req` 仅在 `handles[0]==0` 且唯一活跃 SCB 时重试，多 SCB 歧义 fail-closed；HVS 自动偏置只持久化 `smart_quality_preferred`，不再改用户 `qualityMode`/自适应档，并移除隐式 HVS 激活期锁定；`setDualConnectDHMutualExclusion` 改为原厂 setter 直接传 `true`；双连接查询加 2s 超时、节流按 MAC；清理未使用查找与同步质量偏好文档。
 - [x] **验证** — `:app:assembleDebug` 成功；`:codec-l2hc:testDebugUnitTest` 与 `:core:testDebugUnitTest` 通过。
+- [x] **第三轮代码审查修复（极昼D）** — 去除智慧音频路径固定混淆类名（`q9.b`、`lg.k`、`fg.a`、`xf.a`、`bc.a`、`ed.a`），改为 DexKit 日志字符串锚点/接口契约定位并 fail-closed；`SmartHdView` 状态回调改为 `u4/A1/h2` 字符串锚定 + `e1` 签名唯一消歧，`AtomicInteger` 与质量 presenter 字段要求唯一匹配；`HvsLinkGuard` 动态解析 HidHostService 的 InputDevice Map 字段并删除 `kInPlaceCodecSwitch=false` 死代码；卡片注入节流改为按分组对象；双连接查询加在途防重入、3 秒超时并重试一次后再降级关闭。
+- [x] **验证（第三轮）** — `:app:assembleDebug` 成功；`:codec-l2hc:testDebugUnitTest` 与 `:core:testDebugUnitTest` 通过；SSC/AAC-ELD 无设备仅静态与构建检查。
 ---
 
 ## 合 main 前最终审查待办（2026-12-25，space @ 18f33e7，极昼D）
@@ -345,4 +347,4 @@ so 也不安全，而且现在会从多个公共目录甚至其他模块的目�
 3. 「system_server 里拔插 A2DP 设备那段，我也不太敢合。」
    - ✅ 对应 `OutputRebuildProbe.java` 的 A2 full cycle（反射改 AudioDeviceInventory +
      APM）。不做技术辩解，按 R3.1 三条路交给用户/maintainer 决策。
-- [ ] **跨版本通杀加固（后续）** — 新增质量偏好/双连接路径仍含 `q9.b`、`lg.k`、`fg.a`、`xf.a`、`ed.a` 等固定混淆名，以及 `SmartHdView` 按类型/签名匹配、`AtomicInteger` 首字段、`notifyQualityPresenter` 首字段启发式；智慧音频后续混淆布局变化时可能静默降级，建议后续改用 DexKit/特征定位并加 fail-closed 诊断。
+- [x] **跨版本通杀加固（第三轮已完成，极昼D）** — 质量偏好/双连接路径已去除 `q9.b`、`lg.k`、`fg.a`、`xf.a`、`bc.a`、`ed.a` 固定混淆类名，改为 DexKit 特征锚点/接口解析并 fail-closed 记录诊断；`SmartHdView` 状态回调、`AtomicInteger` 字段和 presenter 字段均去除宽泛启发式匹配。

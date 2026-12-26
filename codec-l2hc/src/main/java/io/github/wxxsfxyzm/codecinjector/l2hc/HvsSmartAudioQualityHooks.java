@@ -15,6 +15,13 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.luckypray.dexkit.DexKitBridge;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
@@ -32,12 +39,15 @@ final class HvsSmartAudioQualityHooks {
     static volatile Object hdServiceInstance;
     static volatile Method hdServiceSetMethod;
     static volatile Class<?> hdServiceEnumClass;
+    static volatile Class<?> hdServiceContractClass;
+    static volatile Method hdRouterGetMethod;
     static final AtomicInteger serviceSetSeq = new AtomicInteger();
     private static volatile WeakReference<Object> dualConnectCardRef;
 
     // ---------------- 质量优先（声音质量优先 / 连接质量优先） ----------------
 
     static void installQualityHooks(XposedInterface xposed, DexKitBridge bridge, ClassLoader loader) {
+        HvsSmartAudioEarbudQuality.install(bridge, loader);
         // 华为“声音质量优先 / 连接稳定优先”不是 quality_switch（智能高清），而是
         // SmartHdView 里的两个单选行：nemo_smart_hd_quality_first / nemo_smart_hd_stability_first。
         // 非华为手机没有 HdSdkService / 3rd ISmartHdService，状态查询永远不回调，
@@ -138,22 +148,20 @@ final class HvsSmartAudioQualityHooks {
 
         // 0) 若服务端下发的本机设置卡片列表缺少 smart_radiobutton，整张
         //    SoundPreferenceView 不会创建，其它 hook 都不会触发；这里补一张。
-        try {
-            Class<?> groupBean = loader.loadClass(
-                    "com.huawei.audiodevicekit.detailsettings.bean.SettingsCardGroupBean");
-            Class<?> actionCb = loader.loadClass("bc.a");
-            Method groupInit = loader.loadClass(
-                    "com.huawei.audiodevicekit.detailsettings.view.baseview.AudioGroupView")
-                    .getDeclaredMethod("m", boolean.class, groupBean, actionCb);
+        Method groupInit = single(bridge, MethodMatcher.create()
+                .declaredClass("com.huawei.audiodevicekit.detailsettings.view.baseview.AudioGroupView")
+                .usingStrings("initData:%s group:%s")
+                .returnType("void"), loader, "audio_group_init");
+        if (groupInit != null) {
             xposed.hook(groupInit).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object group = chain.getArg(1);
                         maybeInjectSmartHdCard(group, loader);
                         return chain.proceed();
                     });
-            log("stage=smart_audio_quality event=group_hook");
-        } catch (Throwable error) {
-            log("stage=smart_audio_quality event=group_hook_failed error=" + error);
+            log("stage=smart_audio_quality event=group_hook via=dexkit");
+        } else {
+            log("stage=smart_audio_quality event=group_hook_failed reason=no_init");
         }
 
         // 2) SmartHdView 初始化：proceed 后强制显示并套用本地状态。
@@ -182,30 +190,34 @@ final class HvsSmartAudioQualityHooks {
                     });
         }
 
-        // 3) 状态/可见性回调：e1/u4 都是 void(int,boolean,int)，A1/h2 是 void(int)。
-        //    远端在非华为机不会回调，或者回调 0 把视图再藏起来；统一替换成按本地状态渲染。
-        try {
-            Class<?> sh = loader.loadClass(smartHdClass);
-            int hookedState = 0;
-            for (Method m : sh.getDeclaredMethods()) {
-                if (m.getReturnType() != void.class) continue;
-                Class<?>[] ps = m.getParameterTypes();
-                boolean hit = (ps.length == 1 && ps[0] == int.class)
-                        || (ps.length == 3 && ps[0] == int.class && ps[1] == boolean.class && ps[2] == int.class);
-                if (!hit) continue;
-                xposed.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            Object view = chain.getThisObject();
-                            smartHdViewRef = new WeakReference<>(view);
-                            applySmartHdView(view, qualityPreferred);
-                            return null;
-                        });
-                hookedState++;
-            }
-            log("stage=smart_audio_quality event=state_hooks class=" + smartHdClass + " n=" + hookedState);
-        } catch (Throwable error) {
-            log("stage=smart_audio_quality event=state_hooks_failed error=" + error);
+        // 3) 状态/可见性回调：按原厂日志字符串锚定 u4/A1/h2，再以参数签名唯一消歧 e1，
+        //    不再全量 hook 所有 void(int) / void(int,boolean,int) 方法。
+        Method smartHdState3 = single(bridge, MethodMatcher.create()
+                .declaredClass(smartHdClass)
+                .usingStrings(" isHighQuality: %s, hdSupportValue:%s")
+                .returnType("void"), loader, "smart_hd_state_u4");
+        Method smartHdState1a = single(bridge, MethodMatcher.create()
+                .declaredClass(smartHdClass)
+                .usingStrings("onActivesState:")
+                .returnType("void"), loader, "smart_hd_state_a1");
+        Method smartHdState1b = single(bridge, MethodMatcher.create()
+                .declaredClass(smartHdClass)
+                .usingStrings("showCodecView:")
+                .returnType("void"), loader, "smart_hd_state_h2");
+        Method smartHdState3Legacy = findUniqueVoid3Method(smartHdClass, smartHdState3, loader);
+        int hookedState = 0;
+        for (Method m : new Method[]{smartHdState3, smartHdState1a, smartHdState1b, smartHdState3Legacy}) {
+            if (m == null) continue;
+            xposed.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object view = chain.getThisObject();
+                        smartHdViewRef = new WeakReference<>(view);
+                        applySmartHdView(view, qualityPreferred);
+                        return null;
+                    });
+            hookedState++;
         }
+        log("stage=smart_audio_quality event=state_hooks class=" + smartHdClass + " n=" + hookedState);
 
         // 4) 点击写入：SmartHdRepository.Oj(String, boolean, boolean) 完全放行原厂逻辑。
         //    isShowDialog=true 时原厂走 s5.b.y0 -> SmartHdView.U6 原厂互斥确认框，
@@ -231,6 +243,11 @@ final class HvsSmartAudioQualityHooks {
             }
             if (serviceSet != null) {
                 hdServiceSetMethod = serviceSet;
+                hdServiceContractClass = findServiceContract(serviceClass, serviceSet);
+                if (hdServiceContractClass == null) {
+                    log("stage=smart_audio_quality event=service_contract_missing class="
+                            + serviceClass.getName());
+                }
                 xposed.hook(serviceSet).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             Object service = chain.getThisObject();
@@ -253,6 +270,23 @@ final class HvsSmartAudioQualityHooks {
         } else {
             log("stage=smart_audio_quality event=service_hook_failed reason=no_marker");
         }
+        Method routerMarker = single(bridge, MethodMatcher.create()
+                .usingStrings("DRouter init by %s!")
+                .returnType("void"), loader, "drouter_marker");
+        if (routerMarker != null) {
+            Class<?> routerClass = routerMarker.getDeclaringClass();
+            for (Method m : routerClass.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers()) || m.getReturnType() == void.class) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 2 && ps[0] == Class.class && ps[1] == String.class) {
+                    m.setAccessible(true);
+                    hdRouterGetMethod = m;
+                    break;
+                }
+            }
+        }
+        log("stage=smart_audio_quality event=router_lookup get="
+                + (hdRouterGetMethod == null ? "null" : describe(hdRouterGetMethod)));
 
         // 4.2) 反向互斥同样完全放行原厂 DualConnectSwitchCard.V -> c1：
         //      isDualConnectDHMutualExclusion=true 时原厂弹 NewCustomDialog，
@@ -305,7 +339,8 @@ final class HvsSmartAudioQualityHooks {
                 + " h3=" + describe(h3) + " query=" + describe(qg) + " set=" + describe(oa));
     }
 
-    private static volatile long lastSmartHdInjectAt;
+    private static final Map<Object, Long> lastSmartHdInjectAtByGroup =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private static void maybeInjectSmartHdCard(Object groupObj, ClassLoader loader) {
         if (groupObj == null) return;
@@ -345,8 +380,11 @@ final class HvsSmartAudioQualityHooks {
                     + " only=" + onlyTitle + " types=" + types);
             if (hasSmart || onlyTitle || cards.isEmpty()) return;
             long now = SystemClock.uptimeMillis();
-            if (now - lastSmartHdInjectAt < 1500) return;
-            lastSmartHdInjectAt = now;
+            synchronized (lastSmartHdInjectAtByGroup) {
+                Long prev = lastSmartHdInjectAtByGroup.get(groupObj);
+                if (prev != null && now - prev < 1500L) return;
+                lastSmartHdInjectAtByGroup.put(groupObj, now);
+            }
             Class<?> beanClass = loader.loadClass(
                     "com.huawei.audiodevicekit.devicemanager.bean.BaseCardBean");
             Object card = beanClass.getDeclaredConstructor().newInstance();
@@ -444,7 +482,7 @@ final class HvsSmartAudioQualityHooks {
             int stabilityId = view.getResources().getIdentifier("nemo_smart_hd_stability_first", "id", pkg);
             applySmartHdRadio(qualityId != 0 ? view.findViewById(qualityId) : null, preferred);
             applySmartHdRadio(stabilityId != 0 ? view.findViewById(stabilityId) : null, !preferred);
-            Field gate = findFieldOfType(view.getClass(), AtomicInteger.class);
+            Field gate = findUniqueFieldOfType(view.getClass(), AtomicInteger.class);
             if (gate != null) {
                 gate.setAccessible(true);
                 Object value = gate.get(view);
@@ -485,11 +523,17 @@ final class HvsSmartAudioQualityHooks {
         }
     }
 
-    private static Field findFieldOfType(Class<?> cls, Class<?> type) {
+    private static Field findUniqueFieldOfType(Class<?> cls, Class<?> type) {
+        List<Field> matches = new ArrayList<>();
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
             for (Field field : c.getDeclaredFields()) {
-                if (field.getType() == type) return field;
+                if (field.getType() == type) matches.add(field);
             }
+        }
+        if (matches.size() == 1) return matches.get(0);
+        if (matches.size() > 1) {
+            log("stage=smart_audio_quality event=field_type_ambiguous class="
+                    + cls.getName() + " type=" + type.getSimpleName() + " n=" + matches.size());
         }
         return null;
     }
@@ -531,6 +575,8 @@ final class HvsSmartAudioQualityHooks {
     private static void notifyQualityPresenter(Object repo, boolean preferred) {
         if (repo == null) return;
         try {
+            List<Method> methods = new ArrayList<>();
+            List<Object> targets = new ArrayList<>();
             for (Class<?> c = repo.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
                 for (Field field : c.getDeclaredFields()) {
                     if (Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
@@ -540,11 +586,18 @@ final class HvsSmartAudioQualityHooks {
                     Method h3 = findMethodByParams(presenter.getClass(), void.class,
                             boolean.class, boolean.class, boolean.class);
                     if (h3 == null) continue;
-                    h3.setAccessible(true);
-                    h3.invoke(presenter, true, true, preferred);
-                    return;
+                    methods.add(h3);
+                    targets.add(presenter);
                 }
             }
+            if (methods.size() != 1) {
+                log("stage=smart_audio_quality event=notify_presenter_skip matches="
+                        + methods.size());
+                return;
+            }
+            Method h3 = methods.get(0);
+            h3.setAccessible(true);
+            h3.invoke(targets.get(0), true, true, preferred);
         } catch (Throwable error) {
             log("stage=smart_audio_quality event=notify_presenter_failed error=" + error);
         }
@@ -568,7 +621,8 @@ final class HvsSmartAudioQualityHooks {
      * 把当前质量偏好写回原厂 HdThirdPartyService 的 HdStatusBean 缓存（调用原厂 np.g$a.c，
      * 与原厂 MBB 回包走同一路径），保证 HVS 自动切声音质量优先后，
      * DualConnectSwitchCard.V() 能读到 QUALITY_FIRST 并进入原厂互斥确认框（极昼D）。
-     */    static void publishSmartHdCache(String mac, boolean preferred) {
+     */
+    static void publishSmartHdCache(String mac, boolean preferred) {
         if (mac == null || hdServiceEnumClass == null) return;
         try {
             Object service = hdServiceInstance;
@@ -583,8 +637,7 @@ final class HvsSmartAudioQualityHooks {
                     field.setAccessible(true);
                     Object helper = field.get(service);
                     if (helper == null) continue;
-                    Method publish = findMethodDeep(helper.getClass(), "c",
-                            String.class, hdServiceEnumClass);
+                    Method publish = findPublishMethod(helper.getClass(), hdServiceEnumClass);
                     if (publish == null) continue;
                     publish.setAccessible(true);
                     publish.invoke(helper, mac, value);
@@ -647,18 +700,76 @@ final class HvsSmartAudioQualityHooks {
 
     private static Object resolveHdService() {
         try {
-            ClassLoader loader = HuaweiSmartAudioBridge.appLoader;
-            if (loader == null) return null;
-            Class<?> router = Class.forName("fg.a", false, loader);
-            Class<?> contract = Class.forName("xf.a", false, loader);
-            Method get = router.getDeclaredMethod("a", Class.class, String.class);
+            Method get = hdRouterGetMethod;
+            Class<?> contract = hdServiceContractClass;
+            if (get == null || contract == null) return null;
             get.setAccessible(true);
             Object service = get.invoke(null, contract, "/smarthdmodule/service/HdThirdPartyService");
             if (service != null) hdServiceInstance = service;
             return service;
         } catch (Throwable error) {
+            log("stage=smart_audio_quality event=service_resolve_failed error=" + error);
             return null;
         }
+    }
+
+    private static Class<?> findServiceContract(Class<?> serviceClass, Method serviceSet) {
+        ArrayDeque<Class<?>> queue = new ArrayDeque<>();
+        HashSet<Class<?>> seen = new HashSet<>();
+        for (Class<?> c = serviceClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Class<?> itf : c.getInterfaces()) queue.add(itf);
+        }
+        while (!queue.isEmpty()) {
+            Class<?> itf = queue.poll();
+            if (!seen.add(itf)) continue;
+            try {
+                Method m = itf.getDeclaredMethod(serviceSet.getName(), serviceSet.getParameterTypes());
+                if (m.getReturnType() == void.class) return itf;
+            } catch (NoSuchMethodException ignored) {
+            }
+            for (Class<?> parent : itf.getInterfaces()) queue.add(parent);
+        }
+        return null;
+    }
+
+    private static Method findUniqueVoid3Method(String className, Method primary, ClassLoader loader) {
+        try {
+            Class<?> sh = loader.loadClass(className);
+            List<Method> matches = new ArrayList<>();
+            for (Method m : sh.getDeclaredMethods()) {
+                if (m.getReturnType() != void.class) continue;
+                if (primary != null && m.equals(primary)) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 3 && ps[0] == int.class && ps[1] == boolean.class
+                        && ps[2] == int.class) {
+                    matches.add(m);
+                }
+            }
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) {
+                log("stage=smart_audio_quality event=state3_legacy_ambiguous n=" + matches.size());
+            }
+        } catch (Throwable error) {
+            log("stage=smart_audio_quality event=state3_legacy_failed error=" + error);
+        }
+        return null;
+    }
+
+    private static Method findPublishMethod(Class<?> helperClass, Class<?> enumClass) {
+        if (enumClass == null) return null;
+        List<Method> matches = new ArrayList<>();
+        for (Class<?> c = helperClass; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (m.getReturnType() != void.class) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 2 && ps[0] == String.class && ps[1] == enumClass) {
+                    matches.add(m);
+                }
+            }
+            if (matches.size() > 1) break;
+        }
+        if (matches.size() == 1) return matches.get(0);
+        return findMethodDeep(helperClass, "c", String.class, enumClass);
     }
 
     private static boolean isQualityFirstEnum(Object value) {
