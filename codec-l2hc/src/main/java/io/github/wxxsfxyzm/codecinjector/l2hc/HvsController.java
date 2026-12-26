@@ -165,6 +165,8 @@ final class HvsController {
                 }
                 hvsTargetConnected = true;
                 mbb.onDeviceConnected(addr);
+                L2hcFeature.log("stage=smart_audio event=target_connected connected=true addr=" + addr);
+                sendSmartAudioState(host.context);
                 if (hvsEnabled && HvsAssetInstaller.isReady()) {
                     HvsRateGuard.onTargetConnected(host, device);
                     // Bluetooth 重启后持久化的 HVS 仍开启时，等 A2DP/echo 握手完成再补发一次 scene。
@@ -190,6 +192,8 @@ final class HvsController {
                 if (addr != null && isTargetAddr(addr)) {
                     hvsTargetConnected = false;
                     if (hvsEnabled) HvsRateGuard.onTargetDisconnected();
+                    L2hcFeature.log("stage=smart_audio event=target_connected connected=false addr=" + addr);
+                    sendSmartAudioState(host.context);
                 }
                 mbb.onDeviceDisconnected(device.getAddress());
             }
@@ -266,6 +270,12 @@ final class HvsController {
                 if (HuaweiSmartAudioBridge.ACTION_QUALITY_SET.equals(action)) {
                     boolean preferred = intent.getBooleanExtra(
                             HuaweiSmartAudioBridge.EXTRA_QUALITY_PREFERRED, true);
+                    if (!preferred && hvsEnabled) {
+                        // HVS 开启期间锁定声音质量优先；拒绝旧版或竞态发来的连接质量优先（极昼D）。
+                        L2hcFeature.log("stage=smart_audio_quality event=quality_set_lock"
+                                + " from=false to=true addr=" + hvsTargetAddr);
+                        preferred = true;
+                    }
                     L2hcFeature.applySmartQuality(ctx, preferred);
 
                 } else if (HuaweiSmartAudioBridge.ACTION_SPATIAL_SET.equals(action)) {
@@ -421,6 +431,9 @@ final class HvsController {
         }
         hvsTargetConnected = true;
         L2hcMbbSpatial.get().onDeviceConnected(targetNow);
+        L2hcFeature.log("stage=smart_audio event=target_connected connected=true addr=" + targetNow
+                + " reason=l2hc_current");
+        sendSmartAudioState(host.context);
         if (hvsEnabled) {
             L2hcMbbSpatial.get().updateHvsState(true, hvsMode);
             host.handler.postDelayed(() -> {
@@ -629,6 +642,8 @@ final class HvsController {
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_MODE, hvsMode)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, hvsUserRoom)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_TARGET_ADDR, hvsTargetAddr)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_TARGET_CONNECTED,
+                            hvsTargetConnected)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_FAULT, hvsFault)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_AUTO_HVS, qualityAutoHvs);
             ctx.sendBroadcast(state, null, options.toBundle());

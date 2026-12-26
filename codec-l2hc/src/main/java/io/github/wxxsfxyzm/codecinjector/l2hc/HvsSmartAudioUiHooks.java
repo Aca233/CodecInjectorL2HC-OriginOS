@@ -54,6 +54,8 @@ final class HvsSmartAudioUiHooks {
 
     // ---------------- 高清空间音频（主页卡片） ----------------
 
+    static volatile Method spatialConnectMethod;
+
     static void installSpatialHooks(XposedInterface xposed, DexKitBridge bridge, ClassLoader loader) {
         // 主页卡片是否插入由 DeviceStateManager 能力位 gs.e.g(mac, "SpatialAudioWidget") 决定：
         // 非华为机没有 MBB/上一版本持久化的能力值，预取结果为 0 时卡片根本不会被构造。
@@ -87,7 +89,8 @@ final class HvsSmartAudioUiHooks {
                         return chain.proceed();
                     });
         }
-        // 主页卡片所有显隐最终走 X5(boolean)：强制 true，跳过 f3()/AAM SDK/tn() 等门禁。
+        // 主页卡片能力门禁最终走 X5(boolean)：强制 true，跳过 f3()/AAM SDK/tn() 等门禁；
+        // 连接态由原厂 sc(isConnected()) 写入 W 后传给 presenter，不再在这里篡改连接态（极昼D）。
         final Method x5 = single(bridge, MethodMatcher.create()
                 .usingStrings("isShowIndHvs = %s, isShow = %s")
                 .returnType("void")
@@ -134,20 +137,30 @@ final class HvsSmartAudioUiHooks {
             setIndHvs = findMethodDeep(widgetClass, "setIndHvs", boolean.class);
             setIndHvsFromMbb = findMethodDeep(widgetClass, "setIndHvsFromMbb", boolean.class);
         }
-        // 非华为机/小米 HyperOS 上 SmartAudio 的设备状态机可能把 FreeClip 2 判成未连接，
+        // 非华为机/小米 HyperOS 上 SmartAudio 的设备状态机可能把已连接的 FreeClip 2 判成未连接，
         // v1() 会调用 sc(isConnected()) -> showWidget(false) -> 整张“高清空间音频”卡片置灰。
-        // 实际耳机音频/MBB 都正常，这里强制 sc(true)，让卡片恢复可点击与正常亮度。
+        // 但不能像以前那样无条件改成 true：耳机真的关闭/断开后必须放行 false，卡片才会按原厂
+        // setConnectState(false) 置灰（alpha=0.38、不可点击）。因此仅在蓝牙侧确认目标仍连接时纠正误判（极昼D）。
         Method sppConnect = single(bridge, MethodMatcher.create()
                 .declaredClass("com.huawei.audiodevicekit.spatialaudio.ui.widget.SpatialAudioWidget")
                 .usingStrings("onSppConnected:%s")
                 .returnType("void")
                 .paramTypes("boolean"), loader, "spatial_connect_state");
         if (sppConnect != null) {
+            spatialConnectMethod = sppConnect;
             xposed.hook(sppConnect).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         if (!isTargetContext(chain.getThisObject(), null)) return chain.proceed();
-                        log("stage=smart_audio_spatial event=connect_force arg=" + chain.getArg(0));
-                        return chain.proceedWith(chain.getThisObject(), new Object[]{Boolean.TRUE});
+                        boolean requested = Boolean.TRUE.equals(chain.getArg(0));
+                        boolean targetConnected = HuaweiSmartAudioBridge.isHvsTargetConnected();
+                        if (!requested && targetConnected) {
+                            log("stage=smart_audio_spatial event=connect_force arg=false"
+                                    + " reason=target_connected");
+                            return chain.proceedWith(chain.getThisObject(), new Object[]{Boolean.TRUE});
+                        }
+                        log("stage=smart_audio_spatial event=connect_state arg=" + requested
+                                + " target_connected=" + targetConnected);
+                        return chain.proceed();
                     });
         }
         if (setIndHvs != null) {
@@ -388,6 +401,24 @@ final class HvsSmartAudioUiHooks {
         log("stage=smart_audio_spatial event=user_room_mode user_room=" + room);
     }
 
+
+    static void applySpatialConnectState(boolean connected) {
+        Handler handler = mainHandler;
+        Runnable task = () -> {
+            Object widget = spatialWidgetRef != null ? spatialWidgetRef.get() : null;
+            Method connect = spatialConnectMethod;
+            if (widget == null || connect == null) return;
+            try {
+                connect.setAccessible(true);
+                connect.invoke(widget, connected);
+                log("stage=smart_audio_spatial event=connect_refresh connected=" + connected);
+            } catch (Throwable error) {
+                log("stage=smart_audio_spatial event=connect_refresh_failed error=" + error);
+            }
+        };
+        if (handler != null) handler.post(task);
+        else task.run();
+    }
 
     static void refreshUi() {
         Handler handler = mainHandler;

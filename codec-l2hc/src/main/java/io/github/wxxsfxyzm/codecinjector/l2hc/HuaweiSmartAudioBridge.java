@@ -87,6 +87,8 @@ public final class HuaweiSmartAudioBridge {
     public static final String EXTRA_QUALITY_AUTO_HVS = "quality_auto_hvs";
     // HVS 目标设备地址，用于 SmartAudio 侧把空间音频 UI/SPP 代理限制在目标设备。
     public static final String EXTRA_HVS_TARGET_ADDR = "hvs_target_addr";
+    // 目标耳机真实蓝牙连接状态；用于区分“原厂状态机误判未连接”与“耳机确实已断开”（极昼D）。
+    public static final String EXTRA_HVS_TARGET_CONNECTED = "hvs_target_connected";
     // SmartAudio SPP 代理对端设备地址，用于蓝牙进程过滤非目标设备帧。
     public static final String EXTRA_SPP_MAC = "spp_mac";
 
@@ -97,12 +99,14 @@ public final class HuaweiSmartAudioBridge {
     static final String KEY_SPATIAL_ROOM = "spatial_room";
     static final String KEY_HVS_ENABLED = "hvs_enabled";
     static final String KEY_HVS_TARGET = "hvs_target_addr";
+    static final String KEY_HVS_TARGET_CONNECTED = "hvs_target_connected";
 
     static volatile boolean qualityPreferred = true;
     static volatile int spatialMode;   // 0=OFF, 1=FOLLOW, 2=FIXED
     static volatile int spatialRoom;
     static volatile boolean hvsEnabled;
     static volatile String hvsTargetAddr;
+    static volatile boolean hvsTargetConnected;
     static volatile ClassLoader appLoader;
     // 部分耳机开启独立空间音频时会与 L2HC 互斥并回落到 AAC；
     // 本 ROM 上 AAC→L2HC 原地重配置失败时，可能把 A2DP 移出音频策略、造成扬声器出声。
@@ -173,6 +177,11 @@ public final class HuaweiSmartAudioBridge {
         spatialRoom = clamp(p.getInt(KEY_SPATIAL_ROOM, 0), 0, 4);
         hvsEnabled = p.getBoolean(KEY_HVS_ENABLED, false);
         hvsTargetAddr = normalizeMac(p.getString(KEY_HVS_TARGET, null));
+        hvsTargetConnected = p.getBoolean(KEY_HVS_TARGET_CONNECTED, false);
+        if (hvsEnabled && !qualityPreferred) {
+            log("stage=smart_audio_quality event=init_pref_lock from=false to=true");
+            qualityPreferred = true;
+        }
         hvsFault = p.getInt(KEY_HVS_FAULT, 0);
         notifiedHvsFault = p.getInt(KEY_HVS_FAULT_NOTIFIED, 0);
         confirmedSpatialMode = -1;
@@ -201,6 +210,16 @@ public final class HuaweiSmartAudioBridge {
                 boolean faultChanged = fault != hvsFault;
                 if (faultChanged) hvsFault = fault;
                 boolean hvsOn = intent.getBooleanExtra(EXTRA_HVS_ENABLED, hvsEnabled);
+                // HVS 开启期间有效偏好必须锁定为声音质量优先；即使收到旧版/竞态的 false 也不接受（极昼D）。
+                if (hvsOn && !pref) {
+                    log("stage=smart_audio_quality event=state_pref_lock from=false to=true");
+                    pref = true;
+                }
+                boolean hasConnectedExtra = intent.hasExtra(EXTRA_HVS_TARGET_CONNECTED);
+                boolean targetConnected = hasConnectedExtra
+                        ? intent.getBooleanExtra(EXTRA_HVS_TARGET_CONNECTED, false)
+                        : hvsTargetConnected;
+                boolean targetConnectedChanged = targetConnected != hvsTargetConnected;
                 // 明确携带但值为空表示蓝牙侧已清空目标；不能回退到旧目标，否则旧设备会一直残留（极昼D）。
                 boolean hasTargetExtra = intent.hasExtra(EXTRA_HVS_TARGET_ADDR);
                 String targetExtra = hasTargetExtra
@@ -215,17 +234,24 @@ public final class HuaweiSmartAudioBridge {
                 spatialRoom = room;
                 hvsEnabled = hvsOn;
                 hvsTargetAddr = target;
+                hvsTargetConnected = targetConnected;
                 SharedPreferences.Editor editor = prefs(ctx).edit()
                         .putBoolean(KEY_QUALITY_PREF, pref)
                         .putInt(KEY_SPATIAL_MODE, mode)
                         .putInt(KEY_SPATIAL_ROOM, room)
-                        .putBoolean(KEY_HVS_ENABLED, hvsOn);
+                        .putBoolean(KEY_HVS_ENABLED, hvsOn)
+                        .putBoolean(KEY_HVS_TARGET_CONNECTED, targetConnected);
                 if (target != null) editor.putString(KEY_HVS_TARGET, target);
                 else editor.remove(KEY_HVS_TARGET);
                 if (faultChanged) editor.putInt(KEY_HVS_FAULT, fault);
                 editor.apply();
                 if (targetChanged) {
                     log("stage=smart_audio event=target addr=" + target);
+                }
+                if (targetConnectedChanged) {
+                    log("stage=smart_audio event=target_connected connected="
+                            + targetConnected + " addr=" + target);
+                    HvsSmartAudioUiHooks.applySpatialConnectState(targetConnected);
                 }
                 if (prefChanged) {
                     // 蓝牙进程的偏好变化（典型：开 HVS 自动切声音质量优先）也要同步下发
@@ -317,6 +343,23 @@ public final class HuaweiSmartAudioBridge {
         String target = hvsTargetAddr;
         String normalized = normalizeMac(mac);
         return target != null && normalized != null && target.equalsIgnoreCase(normalized);
+    }
+
+    static boolean isHvsTargetConnected() {
+        return hvsTargetConnected;
+    }
+
+    /**
+     * HVS 开启期间只允许目标设备保持“声音质量优先”。目标地址未知时按锁定处理，
+     * 避免旧版本/竞态下把连接稳定优先放进来形成共存（极昼D）。
+     */
+    static boolean isHvsQualityLocked(String mac) {
+        if (!hvsEnabled) return false;
+        String target = hvsTargetAddr;
+        String normalized = normalizeMac(mac);
+        if (normalized == null) normalized = currentSmartAudioMac();
+        if (target == null || normalized == null) return true;
+        return target.equalsIgnoreCase(normalized);
     }
 
     /** 当前 SmartAudio 页面/活动设备 MAC：只从已 hook 的原厂视图对象读取，不再依赖固定混淆类名。 */

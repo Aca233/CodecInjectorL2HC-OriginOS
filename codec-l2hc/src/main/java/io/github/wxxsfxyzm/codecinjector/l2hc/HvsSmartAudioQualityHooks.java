@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.view.View;
+import android.widget.Toast;
 import io.github.libxposed.api.XposedInterface;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -107,6 +108,33 @@ final class HvsSmartAudioQualityHooks {
             log("stage=smart_audio_quality event=dual_mutex_hook");
         } catch (Throwable error) {
             log("stage=smart_audio_quality event=dual_mutex_hook_failed error=" + error);
+        }
+        // HVS 开启期间禁止开启“音频连接自动切换/多设备连接”，否则原厂确认框点“开启”后会先下发
+        // CONNECT_FIRST 再打开双连接，造成 HVS 与连接稳定/双设备共存。这里在点击入口按原厂锁定样式
+        // 直接吞掉“从关到开”的点击并 Toast 提示，保留原厂流程（极昼D）。
+        Method dualClick = single(bridge, MethodMatcher.create()
+                .declaredClass("com.huawei.audiodevicekit.dualconnect.view.DualConnectSwitchCard")
+                .usingStrings("clickDualConnectSwitch checkedState: %s isDualConnectDHMutualExclusion: %s")
+                .returnType("void")
+                .paramTypes(), loader, "dual_connect_click");
+        if (dualClick != null) {
+            xposed.hook(dualClick).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object card = chain.getThisObject();
+                        dualConnectCardRef = new WeakReference<>(card);
+                        String mac = currentCardMac(card);
+                        if (isHvsQualityLocked(mac) && !isDualConnectChecked(card)) {
+                            log("stage=smart_audio_quality event=dual_click_block addr=" + mac
+                                    + " hvs_locked=1");
+                            notifyHvsQualityLocked("dual");
+                            refreshDualConnectCard(false);
+                            return null;
+                        }
+                        return chain.proceed();
+                    });
+            log("stage=smart_audio_quality event=dual_click_hook");
+        } else {
+            log("stage=smart_audio_quality event=dual_click_hook_failed reason=no_click");
         }
         // 1) 内联“音质偏好”卡片：即使 ConfigBean 为空被原逻辑整体隐藏，也强制显示并
         //    初始化子 SmartHdView（sound_smart_hd）。
@@ -267,6 +295,14 @@ final class HvsSmartAudioQualityHooks {
                             hdServiceInstance = service;
                             String mac = (String) chain.getArg(0);
                             boolean preferred = isQualityFirstEnum(chain.getArg(1));
+                            if (!preferred && isHvsQualityLocked(mac)) {
+                                log("stage=smart_audio_quality event=service_set_block preferred=false"
+                                        + " addr=" + mac + " hvs_locked=1");
+                                publishSmartHdCache(mac, true);
+                                applyQualityPreferenceFromService(true, "hvs_lock_block");
+                                notifyHvsQualityLocked("service_set");
+                                return null;
+                            }
                             Object result = chain.proceed();
                             serviceSetSeq.incrementAndGet();
                             log("stage=smart_audio_quality event=service_set preferred=" + preferred
@@ -345,6 +381,19 @@ final class HvsSmartAudioQualityHooks {
                     .intercept(chain -> {
                         boolean preferred = (Boolean) chain.getArg(1);
                         String mac = (String) chain.getArg(0);
+                        if (!preferred && isHvsQualityLocked(mac)) {
+                            log("stage=smart_audio_quality event=user_set_block preferred=false"
+                                    + " addr=" + mac + " hvs_locked=1");
+                            publishSmartHdCache(mac, true);
+                            if (!qualityPreferred) {
+                                applyQualityPreferenceFromService(true, "hvs_lock_user");
+                            } else {
+                                HvsSmartAudioUiHooks.refreshUi();
+                            }
+                            notifyHvsQualityLocked("pref");
+                            notifyQualityPresenter(chain.getThisObject(), true);
+                            return null;
+                        }
                         boolean viaService = HvsSmartAudioEarbudQuality.send(mac, preferred);
                         if (!viaService) onUserQualityPreference(preferred);
                         notifyQualityPresenter(chain.getThisObject(), preferred);
@@ -735,6 +784,66 @@ final class HvsSmartAudioQualityHooks {
                     + " addr=" + mac + " error=" + error);
             return false;
         }
+    }
+
+    private static volatile long lastHvsLockToastAt;
+
+    private static void notifyHvsQualityLocked(String source) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastHvsLockToastAt < 2000L) return;
+        lastHvsLockToastAt = now;
+        Runnable toast = () -> {
+            try {
+                Context context = currentContext();
+                if (context != null) {
+                    Toast.makeText(context, "高清空间音频开启期间需保持声音质量优先",
+                            Toast.LENGTH_SHORT).show();
+                }
+            } catch (Throwable error) {
+                log("stage=smart_audio_quality event=lock_toast_failed error=" + error);
+            }
+        };
+        Handler handler = mainHandler;
+        if (handler != null) handler.post(toast);
+        else toast.run();
+        log("stage=smart_audio_quality event=lock_toast src=" + source);
+    }
+
+    private static String currentCardMac(Object card) {
+        try {
+            Method mac = findMethodDeep(card.getClass(), "getCurrentDeviceMac");
+            if (mac != null) {
+                mac.setAccessible(true);
+                Object value = mac.invoke(card);
+                if (value instanceof String) {
+                    String normalized = normalizeMac((String) value);
+                    if (normalized != null) return normalized;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return currentSmartAudioMac();
+    }
+
+    private static boolean isDualConnectChecked(Object card) {
+        if (!(card instanceof View)) return false;
+        try {
+            View view = (View) card;
+            int id = view.getResources().getIdentifier(
+                    "sw_dual_connect", "id", view.getContext().getPackageName());
+            View sw = id != 0 ? view.findViewById(id) : null;
+            Method getChecked = sw != null
+                    ? findMethodDeep(sw.getClass(), "getCheckedState") : null;
+            if (getChecked != null) {
+                getChecked.setAccessible(true);
+                Object value = getChecked.invoke(sw);
+                if (value instanceof Boolean) return (Boolean) value;
+            }
+        } catch (Throwable error) {
+            log("stage=smart_audio_quality event=dual_checked_read_failed error=" + error);
+        }
+        // 读不到状态时按“当前关闭”处理，优先阻止 HVS 期间误开启。
+        return false;
     }
 
     private static Object resolveHdService() {
