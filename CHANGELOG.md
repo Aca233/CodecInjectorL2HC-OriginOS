@@ -1,11 +1,14 @@
 # Changelog
 
-## 1.0.8 (2026-12-25)
+## 1.0.7-L2HC-1 (2026-12-25)
 
 - **Huawei HVS 1.5 高清空间音频**：L2HC 2.0 下支持头部追踪、固定/跟随模式、声场预设与原点重置；
   SmartAudio 仅作无状态 UI/SPP 代理，蓝牙进程为唯一状态源。
 - 对齐官方行为：`2B25` 佩戴门控（非双耳仅本地清跟踪、双耳恢复立即 Follow）、`2B A7` 默认 5 字节短帧、
   `order==-1` 只发一次 `2B58 00` 且不关 SPP、HID 异常经 native 事件回传统一处理。
+- **外置 so 优先，内置兜底**：存在外置 L2HC 编码器 `/data/misc/bluetooth/libl2hcV2.so` 时优先加载，否则使用 APK 内置版本；
+  HVS 优先使用整组外置 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 与 `/data/misc/bluetooth/hvs/`（含 `hrtfConfig.bin`、`reverbConfig.bin`、`hvs_config.xml`、`room_00..24.bin`），
+  整组校验通过才启用，不跨组拼接；外置缺失或不可用时自动回退到内置组（APK 内置 so + `/data/misc/bluetooth/hvs_builtin`），两组都不可用时关闭 HVS。
 - 稳定性/清理：修复长暂停与模式切换原点重置、Follow ACK/Stop ACK 误判、房间切换重置原点；
   新增 HVS 资产缺失 fail-closed、目标设备清除/重登记 debug 入口；清理旧 so 路径回退、echo 日志噪声，
   栈镜像路径改为动态解析，native codec info 夹具修复。
