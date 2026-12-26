@@ -18,6 +18,8 @@ import io.github.wxxsfxyzm.codecinjector.core.BluetoothHost;
 /** HVS 与 L2HC 链路保护：HID 重连守卫 + AAC→L2HC 干净重连修复（极昼D）。 */
 final class HvsLinkGuard {
     private static final long HVS_REPAIR_COOLDOWN_MS = 15000L;
+    /** 主动断开后若迟迟收不到 DISCONNECTED 回调，允许下一次偏好切换重新发起而不是被 pending 卡死。 */
+    private static final long PENDING_SWITCH_TIMEOUT_MS = 10000L;
     private static final Map<String, Long> switchAt = new ConcurrentHashMap<>();
     private static final Map<String, String> switchKind = new ConcurrentHashMap<>();
     private static final Map<String, BluetoothCodecConfig> pendingConfig = new ConcurrentHashMap<>();
@@ -55,6 +57,7 @@ final class HvsLinkGuard {
                 return;
             }
             final Method target = connect;
+            final Class<?> connectReturn = target.getReturnType();
             host.xposed.hook(target).setExceptionMode(
                             io.github.libxposed.api.XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
@@ -70,7 +73,13 @@ final class HvsLinkGuard {
                             L2hcFeature.log("stage=hvs_hid_guard event=skip_phone_connect addr="
                                     + addr + " hvs=" + HvsController.isEnabled()
                                     + " name=" + HvsTargets.safeDeviceName(device));
-                            return Boolean.FALSE;
+                            // 按原方法返回类型返回，避免不同 ROM 的 void/int 签名下
+                            // 返回 Boolean 触发类型转换异常而破坏 HID 原生路径。
+                            if (connectReturn == boolean.class || connectReturn == Boolean.class) {
+                                return Boolean.FALSE;
+                            }
+                            if (connectReturn == int.class || connectReturn == Integer.class) return 0;
+                            return null;
                         }
                         return chain.proceed();
                     });
@@ -116,13 +125,24 @@ final class HvsLinkGuard {
         final String addr = device.getAddress();
         long nowUp = SystemClock.uptimeMillis();
         if (pendingConfig.containsKey(addr)) {
-            // 上一次断开尚未回调时用户又切了偏好：直接覆盖目标偏好，复用同一次重连。
-            pendingConfig.put(addr, cfg);
-            pendingKind.put(addr, kind);
-            switchKind.put(addr, kind);
-            L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " reason=" + reason
-                    + " pref_switch_replace kind=" + kind + " codec=" + cfg.getCodecType());
-            return true;
+            Long pendingSince = switchAt.get(addr);
+            if (pendingSince == null || nowUp - pendingSince > PENDING_SWITCH_TIMEOUT_MS) {
+                // 断开已发出但长时间没有 DISCONNECTED 回调：清掉超时 pending，按新请求重试。
+                pendingConfig.remove(addr);
+                pendingKind.remove(addr);
+                switchAt.remove(addr);
+                switchKind.remove(addr);
+                L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " reason=" + reason
+                        + " pref_switch_pending_stale kind=" + kind);
+            } else {
+                // 上一次断开尚未回调时用户又切了偏好：直接覆盖目标偏好，复用同一次重连。
+                pendingConfig.put(addr, cfg);
+                pendingKind.put(addr, kind);
+                switchKind.put(addr, kind);
+                L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " reason=" + reason
+                        + " pref_switch_replace kind=" + kind + " codec=" + cfg.getCodecType());
+                return true;
+            }
         }
         Long last = switchAt.get(addr);
         String lastKind = switchKind.get(addr);
@@ -134,23 +154,10 @@ final class HvsLinkGuard {
         }
         switchAt.put(addr, nowUp);
         switchKind.put(addr, kind);
-        BluetoothCodecConfig requestCfg = cfg;
-        if (cfg.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC) {
-            // 断开重连前先把 AAC 偏好优先级抬到高于 L2HC 槽位（1200000），
-            // 否则重连时 native SelectSourceCodec 仍会选回 L2HC（极昼D）。
-            try {
-                int priority = Math.max(cfg.getCodecPriority(),
-                        L2hcFeature.CODEC.preferencePriority() + 1000);
-                requestCfg = BluetoothHost.codecConfigWithPriority(cfg,
-                        cfg.getSampleRate(), priority);
-            } catch (Throwable error) {
-                L2hcFeature.log("stage=l2hc_auto_select pref_switch_cfg_error=" + error);
-            }
-        }
         L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " reason=" + reason
                 + " pref_switch_request kind=" + kind + " codec=" + cfg.getCodecType()
-                + " send_prio=" + requestCfg.getCodecPriority());
-        return legacyDisconnectSwitch(host, device, requestCfg, kind, reason, true);
+                + " send_prio=" + cfg.getCodecPriority());
+        return legacyDisconnectSwitch(host, device, cfg, kind, reason, true);
     }
 
     /** 干净重连路径：写入偏好并断开 A2DP 后回连（极昼D）。 */
@@ -175,7 +182,15 @@ final class HvsLinkGuard {
             }
         }
         try {
-            host.disconnectA2dp(device);
+            if (!host.disconnectA2dp(device)) {
+                pendingConfig.remove(addr);
+                pendingKind.remove(addr);
+                switchAt.remove(addr);
+                switchKind.remove(addr);
+                L2hcFeature.log("stage=l2hc_auto_select pref_switch_disconnect_rejected addr=" + addr
+                        + " kind=" + kind);
+                return false;
+            }
             L2hcFeature.log("stage=l2hc_auto_select pref_switch_disconnect_sent addr=" + addr
                     + " kind=" + kind);
             return true;
@@ -288,7 +303,11 @@ final class HvsLinkGuard {
                 }
             }
             try {
-                host.connectA2dp(device);
+                if (!host.connectA2dp(device)) {
+                    L2hcFeature.log("stage=l2hc_auto_select pref_switch_connect_rejected addr=" + addr
+                            + " kind=" + kind);
+                    return;
+                }
                 L2hcFeature.log("stage=l2hc_auto_select pref_switch_connect_sent addr=" + addr
                         + " kind=" + kind);
             } catch (Throwable error) {

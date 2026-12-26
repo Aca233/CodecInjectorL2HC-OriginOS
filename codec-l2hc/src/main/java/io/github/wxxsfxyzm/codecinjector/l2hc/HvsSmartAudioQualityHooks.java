@@ -273,7 +273,10 @@ final class HvsSmartAudioQualityHooks {
                 .declaredClass(smartHdClass)
                 .usingStrings("showCodecView:")
                 .returnType("void"), loader, "smart_hd_state_h2");
-        Method smartHdState3Legacy = findUniqueVoid3Method(smartHdClass, smartHdState3, loader);
+        // 仅在字符串锚点缺失时才做旧版签名兜底，避免新版本同时存在多个
+        // void(int,boolean,int) 方法时误 hook 并吞掉无关业务回调。
+        Method smartHdState3Legacy = smartHdState3 == null
+                ? findUniqueVoid3Method(smartHdClass, null, loader) : null;
         int hookedState = 0;
         for (Method m : new Method[]{smartHdState3, smartHdState1a, smartHdState1b, smartHdState3Legacy}) {
             if (m == null) continue;

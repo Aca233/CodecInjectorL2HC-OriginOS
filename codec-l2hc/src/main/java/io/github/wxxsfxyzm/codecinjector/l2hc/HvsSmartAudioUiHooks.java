@@ -439,18 +439,12 @@ final class HvsSmartAudioUiHooks {
 
     private static void refreshSpatialWidget(Object widget) {
         try {
-            // X1(): getSpatialAudioRoomState() -> F5(roomState) 更新空间模式文本，再 G5() 更新关闭/固定/跟随选中态。
+            // 原 X1()（字符串锚点 spatialAudioRoomState = %s）刷新模式文本与关闭/固定/跟随选中态；
+            // 不再按混淆名 X1/G5 兜底，避免 SmartAudio 更新后误调用同名无关方法。
             Method refresh = spatialRefreshMethod;
-            if (refresh == null) refresh = findMethodDeep(widget.getClass(), "X1");
             if (refresh != null) {
                 refresh.setAccessible(true);
                 refresh.invoke(widget);
-                return;
-            }
-            Method g5 = findMethodDeep(widget.getClass(), "G5");
-            if (g5 != null) {
-                g5.setAccessible(true);
-                g5.invoke(widget);
                 return;
             }
             Method setState = findMethodDeep(widget.getClass(), "setSpatialAudioState", int.class);

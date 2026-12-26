@@ -129,8 +129,10 @@ public final class PortRuntime {
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !BLUETOOTH.equals(intent.getPackage())) return;
+                // receiver 已要求 android.permission.DUMP；Android 17 上 shell 广播的
+                // getSentFromPackage() 可能返回 null，只对非 null 的非 shell/system 发送者拒绝。
                 String sender = getSentFromPackage();
-                if (sender == null || !("com.android.shell".equals(sender) || "android".equals(sender))) return;
+                if (sender != null && !("com.android.shell".equals(sender) || "android".equals(sender))) return;
                 String action = intent.getAction();
                 if (SPATIAL_ON.equals(action) || SPATIAL_OFF.equals(action)) {
                     NativeBridge.setSpatial(SPATIAL_ON.equals(action));

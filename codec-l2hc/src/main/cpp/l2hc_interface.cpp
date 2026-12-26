@@ -10,6 +10,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <mutex>
+
 #include "codec_object.h"
 #include "l2hc_codec_info.h"
 #include "l2hc_packet.h"
@@ -23,6 +25,10 @@ using port::info;
 using port::Read;
 using port::Enqueue;
 using port::Allocate;
+
+// 保护编码器状态与 vendor so 调用：JNI 控制线程（set_quality_mode/init/cleanup）
+// 与音频线程（send_frames/ABR）会并发访问同一 vendor state，统一串行化。
+std::mutex g_codec_mutex;
 
 constexpr uint32_t kChannels = 2;
 constexpr uint32_t kBits = 24;
@@ -170,7 +176,9 @@ void build_display() {
 
 uint32_t bitrate_for_mode(uint32_t mode) {
     if (g_display_size == 0) return kFallbackBitrate;
-    uint32_t index = mode < g_display_size ? mode : g_display_size - 1;
+    // 旧版本保存的高档位在档位更少的耳机上视为越界，回退到显示表第 0 项（自适应），
+    // 不能静默 clamp 到最高档（否则会误跑超频/固定最高码率）。
+    uint32_t index = mode < g_display_size ? mode : 0;
     return g_display[index][1];
 }
 
@@ -212,7 +220,7 @@ uint64_t now_us() {
 // 周期性 pacing 遥测的帧计数（每 1024 帧打点一次）。
 uint32_t raw_read_logs;
 
-void reset() {
+void reset_locked() {
     pcm_fill = 0;
     __atomic_store_n(&g_last_audible_us, 0ULL, __ATOMIC_RELAXED);
     g_pcm_silent = true;
@@ -226,6 +234,11 @@ void reset() {
     abr_clean_ticks = 0;
     abr_last_down = 0;
     packets.reset();
+}
+
+void reset() {
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
+    reset_locked();
 }
 
 // 把一个码率应用到活编码器。由 init()、ABR tick 和 set_quality_mode() 调用。
@@ -277,13 +290,18 @@ void abr_evaluate(uint64_t now) {
     }
 }
 
-void cleanup() {
+void cleanup_locked() {
     hvs::end_stream();
     vendor_close();
     read_pcm = nullptr;
     enqueue = nullptr;
     sample_rate = 0;
-    reset();
+    reset_locked();
+}
+
+void cleanup() {
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
+    cleanup_locked();
 }
 
 uint32_t codec_rate(void* codec) {
@@ -315,7 +333,8 @@ uint16_t codec_bitrate_mask(void* codec) {
 }
 
 void init(const port::PeerParams* peer, void* codec, Read read, Enqueue write) {
-    cleanup();
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
+    cleanup_locked();
     if (!vendor_open()) return;
     sample_rate = codec_rate(codec);
     frame_samples = sample_rate >= 88200 ? 960 : 480;
@@ -324,10 +343,16 @@ void init(const port::PeerParams* peer, void* codec, Read read, Enqueue write) {
     // 码率阶梯由协商到的掩码生成；显示表 = 声明档位 + 未声明的固定档(超频)。
     build_ladder(codec_bitrate_mask(codec));
     build_display();
-    const uint32_t bitrate = bitrate_for_mode(__atomic_load_n(&quality_mode, __ATOMIC_RELAXED));
+    uint32_t mode = __atomic_load_n(&quality_mode, __ATOMIC_RELAXED);
+    if (g_display_size > 0 && mode >= g_display_size) {
+        // 档位数变少时把旧的越界档位真正归零，保证自适应语义（mode=0）而不是按固定档跑。
+        mode = 0;
+        __atomic_store_n(&quality_mode, 0U, __ATOMIC_RELAXED);
+    }
+    const uint32_t bitrate = bitrate_for_mode(mode);
     if (!vendor_configure(sample_rate, static_cast<int>(kBits), static_cast<int>(kChannels),
                           static_cast<int>(frame_samples), static_cast<int>(bitrate))) {
-        cleanup();
+        cleanup_locked();
         return;
     }
     read_pcm = read;
@@ -338,7 +363,7 @@ void init(const port::PeerParams* peer, void* codec, Read read, Enqueue write) {
     //
     ladder_index = 0;
     __atomic_store_n(&active_bitrate, bitrate, __ATOMIC_RELAXED);
-    reset();
+    reset_locked();
     hvs::begin_stream(sample_rate);
     info("l2hc_encoder_init", static_cast<int>(sample_rate), static_cast<int>(frame_samples));
     // 协商结果单独打一行，便于核对「宣告的」与「实跑的」是否一致。
@@ -347,11 +372,15 @@ void init(const port::PeerParams* peer, void* codec, Read read, Enqueue write) {
 }
 
 uint64_t interval_ms() { return kIntervalMs; }
-int effective_frame_size() { return static_cast<int>(packets.capacity()); }
+int effective_frame_size() {
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
+    return static_cast<int>(packets.capacity());
+}
 
 void send_frames(uint64_t /*timestamp_us*/) {
     // 现在按单调墙钟做 pacing；故意忽略栈的 timestamp 参数，
     // 因为它 19 ms 的抖动会造成欠载。
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
     if (!vendor_ready() || !read_pcm || !enqueue || faulted) return;
     if (block_bytes == 0 || block_bytes > sizeof(pcm)) return;
 
@@ -473,8 +502,11 @@ const port::EncoderInterface kInterface{
 }  // namespace
 
 void set_quality_mode(uint32_t mode) {
-    // 显示表条目数可变（声明档 + 超频档），上限由容量约束；越界回自适应。
-    const uint32_t safe = mode < kDisplayCapacity ? mode : 0U;
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
+    // 显示表条目数可变（声明档 + 超频档）；先做容量保护，显示表已建立时
+    // 对越界档位直接归零为自适应。
+    uint32_t safe = mode < kDisplayCapacity ? mode : 0U;
+    if (g_display_size > 0 && safe >= g_display_size) safe = 0U;
     __atomic_store_n(&quality_mode, safe, __ATOMIC_RELAXED);
     // 当流正在播放时，开发者选项的改动应当无需重连就能听到。
     // 重置自适应状态并立即应用新的基准速率；下次会话 init() 也会重新应用。
@@ -491,6 +523,7 @@ int32_t current_bitrate_bps() {
 }
 
 size_t bitrate_ladder_snapshot(uint16_t* out, size_t capacity) {
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
     const uint32_t n = g_ladder_size;
     const size_t count = n < capacity ? static_cast<size_t>(n) : capacity;
     if (out) {
@@ -500,6 +533,7 @@ size_t bitrate_ladder_snapshot(uint16_t* out, size_t capacity) {
 }
 
 size_t display_entries_snapshot(uint32_t* out, size_t capacity) {
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
     const size_t count = g_display_size < capacity ? static_cast<size_t>(g_display_size) : capacity;
     for (size_t i = 0; i < count; ++i) {
         out[i * 2] = g_display[i][0];
@@ -509,8 +543,9 @@ size_t display_entries_snapshot(uint32_t* out, size_t capacity) {
 }
 
 uint32_t bitrate_for_display_mode(uint32_t mode) {
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
     if (g_display_size == 0) return kFallbackBitrate;
-    uint32_t index = mode < g_display_size ? mode : g_display_size - 1;
+    uint32_t index = mode < g_display_size ? mode : 0;
     return g_display[index][1];
 }
 
@@ -540,6 +575,7 @@ uint32_t ms_since_last_audible() {
 }
 
 const port::EncoderInterface* bind(const port::StackApi& stack) {
+    std::lock_guard<std::mutex> lock(g_codec_mutex);
     if (!stack.allocate || !vendor_open()) {
         info("l2hc_vendor_unavailable", 0, 0);
         return nullptr;

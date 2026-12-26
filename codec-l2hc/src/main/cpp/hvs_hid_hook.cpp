@@ -338,8 +338,7 @@ void hook_hh_open_handler(void* conn) {
     if (!pending_matches_target(g_pending_incoming, target, c)) return;
     if (g_resuming.exchange(true)) return;
     port::info("hvs_hid_resume_incoming", static_cast<int>(c[9]), 0);
-    HhConnectStatus status{};
-    btif_hh_connect_fn(g_pending_incoming, true);
+    HhConnectStatus status = btif_hh_connect_fn(g_pending_incoming, true);
     port::info("hvs_hid_resume_result", static_cast<int>(status.value),
                static_cast<int>(c[9]));
     g_resuming.store(false);

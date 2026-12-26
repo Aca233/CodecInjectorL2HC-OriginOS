@@ -32,10 +32,11 @@ final class HvsSmartAudioSppProxy {
     private static volatile ExecutorService sppExecutor;
     private static final Object sppRxLock = new Object();
     private static byte[] sppRxBuf = new byte[0];
-    private static long sppConnectionEpoch;
+    private static volatile long sppConnectionEpoch;
     private static long sppForwardedFrames;
+    private static long sppSentFrames;
     private static long sppLastRetryAt;
-    private static long sppLastStateAt;
+    private static volatile long sppLastStateAt;
     private static volatile int sppLastState = -1;
     private static volatile boolean sppHeartbeatStarted;
     private static volatile String sppDeviceMac;
@@ -262,13 +263,21 @@ final class HvsSmartAudioSppProxy {
     }
 
     static boolean invokeSppSend(Object manager, Method sendMethod, byte[] frame) {
+        long n = ++sppSentFrames;
+        boolean logFrame = n <= 8 || n % 200 == 0;
         try {
             Object result = sendMethod.invoke(manager, (Object) frame);
             boolean ok = Boolean.TRUE.equals(result);
-            HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=tx ok=" + ok + " frame=" + L2hcMbbProtocol.hex(frame));
+            if (logFrame) {
+                HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=tx ok=" + ok
+                        + " n=" + n + " frame=" + L2hcMbbProtocol.hex(frame));
+            }
             return ok;
         } catch (Throwable error) {
-            HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=tx_error error=" + error);
+            if (logFrame) {
+                HuaweiSmartAudioBridge.log("stage=smart_audio_spp event=tx_error n=" + n
+                        + " error=" + error);
+            }
             return false;
         }
     }

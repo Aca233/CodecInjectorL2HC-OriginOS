@@ -212,17 +212,23 @@ public final class L2hcFeature implements CodecFeature {
                     final Long prev = lastSelect.get(addr);
                     if (prev != null && now - prev < 1500L) return;
                     lastSelect.put(addr, now);
-                    final BluetoothCodecStatus live = status;
                     host.handler.post(() -> {
                         try {
-                            if (!cur && !kRespectPeerCodec) {
+                            // 回调快照可能在 post 排队期间已过期（例如耳机先抢跑 AAC、
+                            // 紧接着又协商成 L2HC）；执行前必须再读一次实时状态，避免对已
+                            // 经是 L2HC 的连接误触发 HVS 断开重连或重复写偏好。
+                            BluetoothCodecStatus nowStatus = host.codecStatus(device);
+                            if (nowStatus == null) return;
+                            if (isCurrentCodec(nowStatus, CODEC)) return;
+                            if (!isSelectable(nowStatus, CODEC) || !hasMandatory(nowStatus)) return;
+                            if (!kRespectPeerCodec) {
                                 // 旧强切基线（kRespectPeerCodec=false）：主动把 L2HC 选为 current codec。
                                 // 采样率完全交给 switch/纠偏/首次默认，避免与用户切换竞态——
                                 // autoSelect 写采样率曾导致切48k被写回96k（21:13 实测）。
                                 // 按 AOSP 恒写框架偏好让 MIUI 显示 L2HC，采样率用偏好值。
                                 int selectedBit = sampleRateBit(HvsRateGuard.effectiveRateHz(device));
                                 BluetoothCodecConfig selected = null;
-                                for (BluetoothCodecConfig candidate : live.getCodecsSelectableCapabilities()) {
+                                for (BluetoothCodecConfig candidate : nowStatus.getCodecsSelectableCapabilities()) {
                                     if (CODEC.matches(candidate)) { selected = candidate; break; }
                                 }
                                 if (selected != null) host.setCodecConfigPreference(device,
@@ -231,10 +237,10 @@ public final class L2hcFeature implements CodecFeature {
                                 log("stage=l2hc_auto_select addr=" + addr
                                         + " index=" + CODEC.index + " reason=" + reason
                                         + " select_codec_only=1");
-                            } else if (!cur && kRespectPeerCodec) {
+                            } else {
                                 // 高清空间音频依赖 L2HC；只对 HVS 目标设备做 A2DP 干净重连修复，
                                 // 其他设备仍走尊重耳机协商分支（极昼D）。
-                                if (HvsLinkGuard.tryRepairToL2hc(host, device, live,
+                                if (HvsLinkGuard.tryRepairToL2hc(host, device, nowStatus,
                                         HvsRateGuard.effectiveRateHz(device), reason)) {
                                     return;
                                 } else {
@@ -245,9 +251,6 @@ public final class L2hcFeature implements CodecFeature {
                                             + " respect_peer=1");
                                 }
                             }
-                            // cur=true（已是 L2HC）：采样率不归 autoSelect 管，直接返回。
-                            // 采样率不符由 registerQuality 的纠偏逻辑处理，它有完整的
-                            // 节流/防震荡门控，且不与用户切换的 codec callback 抢写。
                         } catch (Throwable error) {
                             log("stage=l2hc_auto_select error=" + error);
                         }
@@ -330,7 +333,9 @@ public final class L2hcFeature implements CodecFeature {
     private static void setQualityMode(Context context, int mode, SharedPreferences prefs) {
         qualityMode = clampMode(mode);
         L2hcNative.nativeSetQualityMode(qualityMode);
+        boolean prefBefore = smartQualityPreferred;
         syncSmartQualityFromMode();
+        boolean prefChanged = smartQualityPreferred != prefBefore;
         if (prefs != null) {
             prefs.edit()
                     .putInt(PREF_QUALITY, qualityMode)
@@ -340,6 +345,11 @@ public final class L2hcFeature implements CodecFeature {
         log("stage=l2hc_quality applied=" + qualityMode + " persisted=" + (prefs != null)
                 + " smart_pref=" + smartQualityPreferred);
         broadcastState(context);
+        if (prefChanged && context != null) {
+            // 开发者选项切档反推出的偏好变化也要同步给 SmartAudio/耳机侧，
+            // 不能只更新 Settings 的状态广播。
+            HvsController.sendSmartAudioState(context);
+        }
     }
 
     /** 根据当前档位在显示表里的 role 反推“音质偏好”开关状态（0/2 保持原值）。 */
@@ -355,8 +365,11 @@ public final class L2hcFeature implements CodecFeature {
         int[] pairs = L2hcNative.nativeDisplayEntries();
         if (pairs == null || qualityMode < 0 || qualityMode * 2 + 1 >= pairs.length) return;
         int role = pairs[qualityMode * 2];
-        if (role == 1) smartQualityPreferred = false;
-        else if (role == 3 || role == 4) smartQualityPreferred = true;
+        if (role == 1) {
+            // HVS 开启期间声音质量优先是有效锁定，不能因为开发者选项选了
+            // 连接档位就把模块保存的偏好反推回 false（极昼D）。
+            if (!HvsController.isEnabled()) smartQualityPreferred = false;
+        } else if (role == 3 || role == 4) smartQualityPreferred = true;
     }
 
     /**

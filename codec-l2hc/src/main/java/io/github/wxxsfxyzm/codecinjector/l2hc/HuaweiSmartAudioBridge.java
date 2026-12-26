@@ -45,8 +45,8 @@ import org.luckypray.dexkit.result.MethodDataList;
  * 不依赖类名/方法名硬编码；找不到时记录 lookup_failed 并跳过，不影响 App 其它功能。</p>
  *
  * <p>SmartAudio 进程内只负责 UI 放行与状态同步；真正的 L2HC 码率档位和 HVS 1.5/MBB 渲染
- * 在蓝牙进程的 CodecInjector native 里。两者通过显式广播 IPC（无权限 receiver +
- * getSentFromPackage 校验），避免在 SmartAudio 进程加载 libcodecinjector.so。</p>
+ * 在蓝牙进程的 CodecInjector native 里。两者通过显式广播 IPC（BLUETOOTH_CONNECT
+ * 权限 receiver + getSentFromPackage 校验），避免在 SmartAudio 进程加载 libcodecinjector.so。</p>
  */
 public final class HuaweiSmartAudioBridge {
     private HuaweiSmartAudioBridge() {

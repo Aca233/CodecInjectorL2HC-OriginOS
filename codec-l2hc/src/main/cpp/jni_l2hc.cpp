@@ -62,8 +62,11 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeBitrateLadder(JNIEn
 // role 见 l2hc_interface.h 的 DisplayRole；kbps 是该档真实码率。
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jintArray JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeDisplayEntries(JNIEnv* env, jclass) {
-    uint32_t pairs[16];
-    const size_t n = l2hc::display_entries_snapshot(pairs, 16);
+    // display_entries_snapshot 的 capacity 单位是 (role,kbps) 对，每个条目写 2 个 uint32；
+    // 最多 16 对（1 自适应 + 8 阶梯 + 3 超频），缓冲区必须是 32 个 uint32（极昼D）。
+    constexpr size_t kMaxDisplayPairs = 16;
+    uint32_t pairs[kMaxDisplayPairs * 2];
+    const size_t n = l2hc::display_entries_snapshot(pairs, kMaxDisplayPairs);
     jintArray out = env->NewIntArray(static_cast<jsize>(n * 2));
     if (!out) return nullptr;
     env->SetIntArrayRegion(out, 0, static_cast<jsize>(n * 2),

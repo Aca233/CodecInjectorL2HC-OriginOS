@@ -137,9 +137,10 @@ public final class HvsSppRouter {
         return new ProxyTx(proxyEpoch, txId);
     }
 
-    /** 处理 SmartAudio 回执；epoch 不匹配的回执直接丢弃。 */
+    /** 处理 SmartAudio 回执；epoch 不匹配、txId 越界或已过期的回执直接丢弃。 */
     public synchronized TxResult onTxResult(long proxyEpoch, long txId, boolean ok) {
-        if (proxyEpoch != this.proxyEpoch) {
+        if (proxyEpoch != this.proxyEpoch || txId <= 0 || txId > lastTxId
+                || txId < lastCompletedTxId) {
             return new TxResult(false, proxyEpoch, txId, ok);
         }
         lastCompletedTxId = txId;

@@ -436,7 +436,8 @@ bool route_codec_info(int32_t index, void* codec_id, uint8_t* caps, void* cfg,
         uint8_t* c = static_cast<uint8_t*>(cfg);
         // 采样率跟随开发者选项（经 port::note_preferred_rate 写入），与
         // codec info 的 rate 保持一致：0x02=48 kHz、0x08=96 kHz 是栈的枚举位。
-        const uint32_t rate = (g_preferred_rate >= 88200) ? 0x08 : 0x02;
+        const uint32_t preferred = __atomic_load_n(&g_preferred_rate, __ATOMIC_RELAXED);
+        const uint32_t rate = (preferred >= 88200) ? 0x08 : 0x02;
         const uint32_t bits = 0x02, channels = 0x02;
         memcpy(c + 8, &rate, sizeof(rate));
         memcpy(c + 12, &bits, sizeof(bits));
@@ -596,9 +597,11 @@ unsigned int route_write_req(uint8_t handle, void* packet, uint32_t timestamp,
     if (result == 0) __atomic_fetch_add(&write_req_ok, 1UL, __ATOMIC_RELAXED);
     else __atomic_fetch_add(&write_req_bad, 1UL, __ATOMIC_RELAXED);
     unsigned long total = __atomic_fetch_add(&write_req_calls, 1UL, __ATOMIC_RELAXED) + 1;
-    // 记录最初几次调用、任何失败，以及每 200 包一次的定期快照
-    // （足以看出发包点到底有没有被到达）。
-    if (logs_left(&write_req_logs) || result != 0 || total % 200 == 0) {
+    unsigned long bad = __atomic_load_n(&write_req_bad, __ATOMIC_RELAXED);
+    // 记录最初几次调用、前 16 次失败、每 200 包定期快照；持续失败时按失败次数
+    // 限频，避免句柄异常时每个 10ms 包都写一条 warning 刷屏。
+    bool failure_log = result != 0 && (bad <= 16UL || bad % 200UL == 0);
+    if (logs_left(&write_req_logs) || failure_log || total % 200 == 0) {
         info("write_req", static_cast<int>(handle), static_cast<int>(result));
     }
     return result;
@@ -764,11 +767,11 @@ void note_l2hc_encoder_rate(uint32_t rate) {
 }
 
 void note_preferred_rate(uint32_t rate) {
-    g_preferred_rate = rate;
+    __atomic_store_n(&g_preferred_rate, rate, __ATOMIC_RELAXED);
 }
 
 uint32_t preferred_rate() {
-    return g_preferred_rate;
+    return __atomic_load_n(&g_preferred_rate, __ATOMIC_RELAXED);
 }
 
 }  // namespace port

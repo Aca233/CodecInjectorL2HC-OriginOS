@@ -86,4 +86,19 @@ public class HvsSppRouterTest {
         assertEquals(tx.txId + 1, next.txId);
         assertEquals(2L, next.epoch);
     }
+
+    @Test public void staleOrUnknownTxResultIsRejected() {
+        FakeClock clock = new FakeClock();
+        HvsSppRouter r = new HvsSppRouter(clock);
+        r.onHeartbeat(true, 1L);
+        assertFalse(r.onTxResult(1L, 99L, true).accepted);
+        HvsSppRouter.ProxyTx tx1 = r.beginTx();
+        HvsSppRouter.ProxyTx tx2 = r.beginTx();
+        assertNotNull(tx1);
+        assertNotNull(tx2);
+        assertTrue(r.onTxResult(1L, tx2.txId, true).accepted);
+        assertEquals(HvsSppRouter.TxStatus.DONE_OK, r.txStatus(tx2.txId));
+        assertFalse(r.onTxResult(1L, tx1.txId, false).accepted);
+        assertEquals(HvsSppRouter.TxStatus.DONE_OK, r.txStatus(tx2.txId));
+    }
 }

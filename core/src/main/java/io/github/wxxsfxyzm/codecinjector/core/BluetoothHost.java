@@ -146,19 +146,31 @@ public final class BluetoothHost {
      * active device 时由调用方触发。方法动态解析，找不到时抛异常，
      * 调用方会记日志，不会误伤其它设备。
      */
-    public void disconnectA2dp(BluetoothDevice device) throws ReflectiveOperationException {
+    public boolean disconnectA2dp(BluetoothDevice device) throws ReflectiveOperationException {
         Object service = a2dpService();
         Method method = resolveA2dpConnectMethod(service, "disconnect");
         if (method == null) throw new NoSuchMethodException("A2dpService.disconnect(BluetoothDevice)");
-        method.invoke(service, device);
+        return invokeA2dpBoolean(method, service, device);
     }
 
-    /** 回连指定设备的 A2DP 连接（方法动态解析）。 */
-    public void connectA2dp(BluetoothDevice device) throws ReflectiveOperationException {
+    /** 回连指定设备的 A2DP 连接（方法动态解析）。@return 同 {@link #disconnectA2dp}。 */
+    public boolean connectA2dp(BluetoothDevice device) throws ReflectiveOperationException {
         Object service = a2dpService();
         Method method = resolveA2dpConnectMethod(service, "connect");
         if (method == null) throw new NoSuchMethodException("A2dpService.connect(BluetoothDevice)");
-        method.invoke(service, device);
+        return invokeA2dpBoolean(method, service, device);
+    }
+
+    /**
+     * @return 反射调用返回值：布尔/数值返回值按真假返回，void 方法视为请求已执行（true）。
+     */
+    private static boolean invokeA2dpBoolean(Method method, Object service, BluetoothDevice device)
+            throws ReflectiveOperationException {
+        method.setAccessible(true);
+        Object result = method.invoke(service, device);
+        if (result instanceof Boolean) return (Boolean) result;
+        if (result instanceof Number) return ((Number) result).intValue() != 0;
+        return true;
     }
 
     /** 一次性诊断：列出 A2dpService 类及父类上所有含 connect 的方法，便于确认 API。 */

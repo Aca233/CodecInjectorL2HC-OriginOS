@@ -35,6 +35,9 @@ final class HvsController {
     private static volatile boolean hvsTargetConnected;
     private static volatile int hvsFault;
     private static volatile boolean pendingHvsQualityToast;
+    // 资产释放完成到主线程真正把持久化状态写入 native 之间存在短暂窗口；
+    // 期间不要因为 native 尚未开启就反向把持久化的 HVS 状态清掉。
+    private static volatile boolean hvsRestoreApplied;
 
     private HvsController() {
     }
@@ -67,6 +70,7 @@ final class HvsController {
         if (BuildConfig.DEBUG) HvsDebugReceiver.install(host);
         HvsLinkGuard.install(host);
         // 资产释放放到后台线程；完成前 HVS 不回写 native / 不打开，保持 fail-closed（极昼D）。
+        hvsRestoreApplied = false;
         HvsAssetInstaller.installAsync(host.context, ok -> {
             Runnable apply = () -> {
                 if (ok) {
@@ -74,6 +78,7 @@ final class HvsController {
                 } else {
                     L2hcFeature.log("stage=hvs_asset event=install_failed_fail_closed");
                     hvsEnabled = false;
+                    hvsRestoreApplied = true;
                     L2hcNative.nativeSetHvsEnabled(false);
                     persistHvsEnabledMode();
                     L2hcMbbSpatial.get().updateHvsState(false, hvsMode);
@@ -127,16 +132,20 @@ final class HvsController {
 
     /** 资产就绪后再把持久化的 HVS 状态写入 native/MBB，确保缺资产时 fail-closed（极昼D）。 */
     private static void applyRestoredHvsState(BluetoothHost host) {
+        // 先写入模式和房间再启用：set_enabled 会按当前 room 预加载房间资产，
+        // 否则先以默认 mode/room 初始化一次再切房间，既浪费一次 SetPara 也存在瞬态错房间。
+        L2hcNative.nativeSetHvsMode(hvsMode);
+        L2hcNative.nativeSetHvsRoom(hvsRoom);
+        L2hcNative.nativeSetHvsEnabled(hvsEnabled);
+        refreshHvsFault("restore");
+        syncTargetAddrToNative();
+        hvsRestoreApplied = true;
+        if (hvsEnabled) reconcileNativeActive("restore");
         if (hvsEnabled) {
             // 兼容旧版本保存状态：已开启 HVS 但偏好仍为连接质量优先时静默纠正为声音质量优先，
             // 不改用户已选的 L2HC 码率档位/自适应档（极昼D）。
             L2hcFeature.enableSmartQualityPreferenceFromHvs(host.context);
         }
-        L2hcNative.nativeSetHvsEnabled(hvsEnabled);
-        L2hcNative.nativeSetHvsMode(hvsMode);
-        L2hcNative.nativeSetHvsRoom(hvsRoom);
-        refreshHvsFault("restore");
-        syncTargetAddrToNative();
         L2hcMbbSpatial.get().updateHvsState(hvsEnabled, hvsMode);
         HvsRateGuard.syncRestoredRate(host, hvsEnabled);
         L2hcFeature.log("stage=hvs_asset event=applied_after_ready enabled=" + hvsEnabled
@@ -491,6 +500,41 @@ final class HvsController {
         }
     }
 
+    /**
+     * native 可能因资产/room 加载或运行时故障 fail-closed 把自身 enabled 清掉；
+     * Java 侧必须同步回关闭，避免 UI、码率锁和 MBB 会话停留在开启态。
+     * @return true 表示 native 仍处于激活状态（或尚未到可判断阶段）
+     */
+    private static boolean reconcileNativeActive(String reason) {
+        return reconcileNativeActive(reason, false);
+    }
+
+    private static boolean reconcileNativeActive(String reason, boolean forceBeforeRestore) {
+        if (!hvsEnabled || !HvsAssetInstaller.isReady()) return hvsEnabled;
+        // 恢复落地前的普通状态上报不能把持久化的开启态误清掉；但显式开关/切房间已直接调用 native，
+        // 必须立即核对 native 结果，不能被 hvsRestoreApplied 窗口掩盖失败（fail-closed）。
+        if (!forceBeforeRestore && !hvsRestoreApplied) return hvsEnabled;
+        refreshHvsFault(reason);
+        if (isActuallyActive()) return true;
+        L2hcFeature.log("stage=hvs_control event=native_inactive_disabled reason=" + reason
+                + " fault=" + hvsFault);
+        hvsEnabled = false;
+        try {
+            L2hcNative.nativeSetHvsEnabled(false);
+        } catch (Throwable ignored) {
+        }
+        L2hcMbbSpatial.get().updateHvsState(false, hvsMode);
+        persistHvsEnabledMode();
+        try {
+            if (hvsTargetAddr != null) {
+                byte[] raw = HvsTargets.macToRawAddress(hvsTargetAddr);
+                if (raw != null) L2hcNative.nativeSendHiechoAudioScene(raw, 0);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     static void applySmartSpatial(Context ctx, int requestedMode, BluetoothHost host) {
         if (requestedMode < 0 || requestedMode > 2) {
             L2hcFeature.log("stage=smart_audio_spatial event=invalid_mode mode=" + requestedMode);
@@ -499,6 +543,11 @@ final class HvsController {
         boolean enable = requestedMode != 0;
         if (enable && !HvsAssetInstaller.isReady()) {
             L2hcFeature.log("stage=smart_audio_spatial event=enable_blocked_asset_not_ready");
+            if (!hvsRestoreApplied && hvsEnabled) {
+                // 启动期资产仍在异步释放，保留已持久化的开启态等待 restore 重放；
+                // 此时 SmartAudio 的状态同步不能把用户的 HVS 开关清掉。
+                return;
+            }
             hvsEnabled = false;
             L2hcNative.nativeSetHvsEnabled(false);
             L2hcMbbSpatial.get().updateHvsState(false, hvsMode);
@@ -512,13 +561,6 @@ final class HvsController {
         if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
         hvsEnabled = enable;
         if (enable) {
-            if (L2hcFeature.enableSmartQualityPreferenceFromHvs(ctx)) {
-                // 不再对齐原厂的“仅激活期锁定”：开启 HVS 时直接把保存偏好改为声音质量优先，
-                // 不改用户已选的 L2HC 码率档位（固定档/自适应档均保持）（极昼D）。
-                pendingHvsQualityToast = true;
-            }
-        }
-        if (enable) {
             // 仅当当前设备是 HVS 候选设备（华为产品名命中或当前是 L2HC）时才更新目标，
             // 防止在 SSC / AAC-ELD 连接上误把非目标设备记为 HVS 目标（极昼D）。
             BluetoothDevice active = HvsTargets.activeDevice(host);
@@ -531,15 +573,32 @@ final class HvsController {
                 }
             }
         }
-        if (hvsEnabled) {
+        // 先写模式/房间再启用：enable 时 set_enabled 会按当前 g_room 一次性预加载；
+        // disable 时无需再写 room，避免在已启用态触发无谓的 room_preloaded 日志。
+        L2hcNative.nativeSetHvsMode(hvsMode);
+        if (enable) L2hcNative.nativeSetHvsRoom(hvsRoom);
+        L2hcNative.nativeSetHvsEnabled(hvsEnabled);
+        refreshHvsFault(enable ? "spatial_enable" : "spatial_disable");
+        if (hvsEnabled && !reconcileNativeActive("spatial_enable", true)) {
+            // native fail-closed：不要把 Java 状态、码率锁、偏好或 SmartAudio UI 留在开启态。
+            if (wasEnabled) HvsRateGuard.restore(host, "spatial_enable_failed");
+            persistHvsEnabledMode();
+            L2hcFeature.log("stage=smart_audio_spatial event=native_enable_failed"
+                    + " enabled=false mode=" + hvsMode + " fault=" + hvsFault);
+            sendSmartAudioState(ctx);
+            return;
+        }
+        if (enable) {
+            if (L2hcFeature.enableSmartQualityPreferenceFromHvs(ctx)) {
+                // 不再对齐原厂的“仅激活期锁定”：开启 HVS 时直接把保存偏好改为声音质量优先，
+                // 不改用户已选的 L2HC 码率档位（固定档/自适应档均保持）（极昼D）。
+                pendingHvsQualityToast = true;
+            }
             // 开启（或已开启时再点模式）统一把有效采样率切到 48 kHz，等价开发者选项选 48k。
             HvsRateGuard.enforce(host, wasEnabled ? "spatial_mode" : "spatial_enable");
         } else if (wasEnabled) {
             HvsRateGuard.restore(host, "spatial_disable");
         }
-        L2hcNative.nativeSetHvsEnabled(hvsEnabled);
-        L2hcNative.nativeSetHvsMode(hvsMode);
-        refreshHvsFault(enable ? "spatial_enable" : "spatial_disable");
         // 官方 setLowLatencyMode 对 HVS 固定/跟随两种模式都开启，关闭 HVS 才恢复默认。
         sendHiechoScene(host, hvsEnabled ? 17 : 0, hvsEnabled ? "spatial_on" : "spatial_off");
         if (enable && (!wasEnabled || hvsMode != oldMode)) {
@@ -565,6 +624,9 @@ final class HvsController {
         hvsRoom = room;
         L2hcNative.nativeSetHvsRoom(hvsRoom);
         refreshHvsFault("room");
+        if (hvsEnabled && !reconcileNativeActive("room")) {
+            HvsRateGuard.restore(null, "room_native_inactive");
+        }
         SharedPreferences current = L2hcFeature.prefs;
         if (current != null) current.edit().putInt(PREF_HVS_ROOM, hvsRoom).apply();
         L2hcFeature.log("stage=hvs_room event=applied room_index=" + hvsRoom);
@@ -622,7 +684,10 @@ final class HvsController {
         if (ctx == null) return;
         try {
             refreshHvsFault("state");
-            boolean hvsReady = hvsEnabled && HvsAssetInstaller.isReady();
+            if (hvsEnabled && HvsAssetInstaller.isReady() && !reconcileNativeActive("state")) {
+                HvsRateGuard.restore(null, "state_native_inactive");
+            }
+            boolean hvsReady = hvsEnabled && HvsAssetInstaller.isReady() && isActuallyActive();
             boolean qualityEffective = L2hcFeature.smartQualityPreferred;
 
             boolean qualityAutoHvs = pendingHvsQualityToast;

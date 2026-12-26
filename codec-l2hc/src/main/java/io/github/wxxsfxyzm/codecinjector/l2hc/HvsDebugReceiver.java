@@ -73,8 +73,10 @@ final class HvsDebugReceiver {
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
+                // Android 17 上 adb/shell 发来的显式广播可能拿不到 sentFromPackage（null）；
+                // receiver 已要求 android.permission.DUMP，仍只允许 shell/system 级别发送。
                 String sender = getSentFromPackage();
-                if (sender == null || !("com.android.shell".equals(sender) || "android".equals(sender))) return;
+                if (sender != null && !("com.android.shell".equals(sender) || "android".equals(sender))) return;
                 String action = intent.getAction();
                 String mac = intent.getStringExtra("mac");
                 String uuid = intent.getStringExtra("uuid");
