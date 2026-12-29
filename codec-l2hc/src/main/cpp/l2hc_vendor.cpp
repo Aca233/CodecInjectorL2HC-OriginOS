@@ -6,6 +6,7 @@
 #include <string.h>
 #include <android/log.h>
 
+#include "memfd_dlopen.h"
 #include "port_api.h"
 
 namespace l2hc {
@@ -71,9 +72,12 @@ static const char* source_name(int source) {
     return source == 1 ? "external" : "builtin";
 }
 void* try_open(const char* path, int source) {
-    void* handle = dlopen(path, RTLD_NOW);
+    char memfd_err[256] = {0};
+    void* handle = (source == 1)
+            ? dlopen_external_via_memfd(path, "libl2hcV2.so", RTLD_NOW, memfd_err, sizeof(memfd_err))
+            : dlopen(path, RTLD_NOW);
     if (!handle) {
-        const char* error = dlerror();
+        const char* error = (source == 1 && memfd_err[0]) ? memfd_err : dlerror();
         info("l2hc_vendor_dlopen", source, error && error[0] ? 1 : 0);
         CI_LOGI("l2hc vendor dlopen FAIL source=%s path=%s err=%s",
                 source_name(source), path, error ? error : "?");

@@ -22,6 +22,17 @@ public final class NativeBridge {
 
     private static native void nativeSetPitch(float radians);
 
+    private static native boolean nativeIsMtkStack();
+
+    /** True when the native core detected the MediaTek Android 17 Bluetooth stack. */
+    public static boolean isMtkStack() {
+        try {
+            return nativeIsMtkStack();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Turns Dolby spatial rendering on or off, as the earbuds' spatial audio switch asks. While the
      * system Spatializer renders the stream (it can on software A2DP with the bt-spatial-zn

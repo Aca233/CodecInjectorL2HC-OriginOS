@@ -37,8 +37,23 @@ public final class SystemEffectLink {
     private SystemEffectLink() {
     }
 
+    /** True when HyperOS' AudioEffectCenter class is present on this ROM. */
+    public static boolean isSupported() {
+        try {
+            Class.forName("android.media.audiofx.AudioEffectCenter", false,
+                    SystemEffectLink.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Bluetooth process: the spatial audio setting of the active device, whose address is given. */
     public static void send(Context context, boolean spatial, String address) {
+        if (!isSupported()) {
+            Log.w(TAG, "stage=effect_link event=skipped reason=no_audio_effect_center");
+            return;
+        }
         try {
             if (!SystemSpatializer.canRender(address)) {
                 Log.w(TAG, "stage=effect_link event=skipped reason=no_system_spatializer");
@@ -56,6 +71,10 @@ public final class SystemEffectLink {
 
     /** System server: waits for boot, then follows the switch. */
     public static void startInSystemServer() {
+        if (!isSupported()) {
+            Log.w(TAG, "stage=effect_link event=skipped reason=no_audio_effect_center");
+            return;
+        }
         HandlerThread thread = new HandlerThread("CodecInjectorEffectLink");
         thread.start();
         Handler handler = new Handler(thread.getLooper());

@@ -42,7 +42,14 @@ struct CodecPlugin {
     // 是否由本插件覆盖 provider::codec_info 的 CodecId/caps/cfg。
     // 只有 L2HC 需要；SSC/AAC-ELD 必须保留栈原生返回值（AAC-ELD 为 16-bit/48k）。
     bool override_codec_info = false;
+    // 可选：按当前蓝牙栈 profile 动态决定 codec 槽位索引（如 MTK Android 17 用 5，
+    // HyperOS 用 16）。nullptr = 使用静态 index 字段。
+    int32_t (*resolve_index)() = nullptr;
 };
+
+inline int32_t plugin_index(const CodecPlugin& codec) {
+    return codec.resolve_index ? codec.resolve_index() : codec.index;
+}
 
 constexpr size_t kMaxCodecs = 8;
 

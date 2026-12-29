@@ -34,11 +34,16 @@ void Factory::construct_extension(void* storage, int32_t index, bool source) {
         return;
     }
     callbacks_.construct_base(storage, *codec_at(position));
-    *static_cast<const CodecTable**>(storage) = &tables_[position];
+    const CodecLayout& layout = codec_layout();
+    if (layout.mtk_vtable && mtk_tables_) {
+        *static_cast<const CodecTableMtk**>(storage) = &mtk_tables_[position];
+    } else {
+        *static_cast<const CodecTable**>(storage) = &tables_[position];
+    }
     // The factory passes source=false for vendor indexes even though it then places them in the
     // source list, and the extension branch does not invoke the virtual init: initialize the source
     // object here.
-    static_cast<uint8_t*>(storage)[0x1ff] = 1;
+    static_cast<uint8_t*>(storage)[layout.is_source] = 1;
     constructed_[position] = tables_[position].init(storage);
 }
 

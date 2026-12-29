@@ -111,9 +111,10 @@ void construct_base(void* object, const CodecPlugin& codec) {
     const size_t length = strnlen(codec.name, sizeof(name.bytes) - 2);
     name.bytes[0] = static_cast<uint8_t>(length * 2);
     memcpy(name.bytes + 1, codec.name, length);
-    memset(object, 0, kCodecObjectSize);
-    base_construct(object, codec.index, codec.codec_id, &name, codec.priority);
-    info("codec_constructed", codec.index, 0);
+    const int32_t idx = plugin_index(codec);
+    memset(object, 0, codec_layout().object_size);
+    base_construct(object, idx, codec.codec_id, &name, codec.priority);
+    info("codec_constructed", idx, 0);
 }
 void destroy_base(void* object) { base_destroy(object); }
 void free_object(void* object, size_t size) { sized_delete(object, size); }
@@ -139,6 +140,7 @@ constexpr bool kIsolateL2hcHooks = true;
 // codec; on the way back to AAC the stack skips start_session so audio falls back to speaker.
 using SessionCall = void (*)();
 using SetupCodec = bool (*)(const void*);
+using SetupCodecAddr = bool (*)(const void*, uint64_t);
 void* setup_codec_backup;
 void* start_session_backup;
 void* end_session_backup;
@@ -162,8 +164,7 @@ void observe_end_session() {
     session_started = false;
     session_rate = 0;
 }
-bool observe_setup_codec(const void* config) {
-    bool result = reinterpret_cast<SetupCodec>(setup_codec_backup)(config);
+void after_setup_codec() {
     const bool l2hc_init = encoder_rate_pending && l2hc_restart_pending;
     configured_rate = encoder_rate_pending ? encoder_rate : 0;
     encoder_rate_pending = false;
@@ -189,6 +190,15 @@ bool observe_setup_codec(const void* config) {
         if (session_started) observe_end_session();
         observe_start_session();
     }
+}
+bool observe_setup_codec(const void* config) {
+    bool result = reinterpret_cast<SetupCodec>(setup_codec_backup)(config);
+    after_setup_codec();
+    return result;
+}
+bool observe_setup_codec_addr(const void* config, uint64_t raw_addr) {
+    bool result = reinterpret_cast<SetupCodecAddr>(setup_codec_backup)(config, raw_addr);
+    after_setup_codec();
     return result;
 }
 
@@ -245,7 +255,7 @@ const EncoderInterface* route_generic_encoder(const uint8_t* codec) {
     __atomic_store_n(&l2hc_encoder_active, use_plugin, __ATOMIC_RELAXED);
     if (use_plugin) {
         const EncoderInterface* result = plugin->encoder();
-        if (logs_left(&vendor_logs)) info("generic_encoder", result != nullptr, plugin->index);
+        if (logs_left(&vendor_logs)) info("generic_encoder", result != nullptr, plugin_index(*plugin));
         return result;
     }
     using GenericEncoder = const EncoderInterface* (*)(const uint8_t*);
@@ -275,14 +285,22 @@ unsigned int route_start_req(uint8_t* handles, uint8_t count) {
     }
     // 只在唯一活跃 SCB 时重试；多设备/多 SCB 同时活跃时放弃（fail-closed），
     // 避免把 L2HC 的 START/WRITE 句柄错写到其它设备的 SCB（极昼D）。
+    const CodecLayout& layout = codec_layout();
     auto scb = reinterpret_cast<ScbByHdl>(scb_by_hdl_backup);
     unsigned int active_handle = 0;
     for (unsigned int h = 1; h <= 96; ++h) {
         void* p = scb(static_cast<uint16_t>(h));
         if (!p) continue;
-        uint8_t state = *reinterpret_cast<const uint8_t*>(
-            static_cast<const uint8_t*>(p) + 0x1fe);
-        if (state == 0) continue;
+        const uint8_t* bytes = static_cast<const uint8_t*>(p);
+        bool active = false;
+        if (layout.scb_active_is_ptr) {
+            uintptr_t ccb = 0;
+            memcpy(&ccb, bytes + layout.scb_active_offset, sizeof(ccb));
+            active = ccb != 0;
+        } else {
+            active = bytes[layout.scb_active_offset] != 0;
+        }
+        if (!active) continue;
         if (active_handle != 0) {
             if (logs_left(&start_fix_logs))
                 info("start_retry_ambiguous", static_cast<int>(active_handle),
@@ -323,7 +341,8 @@ bool observe_init(void* codecs) {
     info("codec_init_end", result, 0);
     if (result) {
         for (size_t i = 0; i < codec_count(); ++i) {
-            info("codec_enabled", is_supported(codecs, codec_at(i)->index), codec_at(i)->index);
+            const int32_t idx = plugin_index(*codec_at(i));
+            info("codec_enabled", is_supported(codecs, idx), idx);
         }
     }
     return result;
@@ -376,16 +395,27 @@ void install_session_restart(uintptr_t base) {
         const char* start;
         const char* end;
         int id;
+        bool takes_addr;
     };
     const Trio trios[] = {
         {"_ZN9bluetooth5audio4aidl4a2dp11setup_codecERKNS0_4a2dp24ahal_codec_configurationE",
          "_ZN9bluetooth5audio4aidl4a2dp13start_sessionEv",
-         "_ZN9bluetooth5audio4aidl4a2dp11end_sessionEv", 2},
+         "_ZN9bluetooth5audio4aidl4a2dp11end_sessionEv", 2, false},
         {"_ZN9bluetooth5audio4a2dp11setup_codecERKNS1_24ahal_codec_configurationE",
          "_ZN9bluetooth5audio4a2dp13start_sessionEv",
-         "_ZN9bluetooth5audio4a2dp11end_sessionEv", 1},
+         "_ZN9bluetooth5audio4a2dp11end_sessionEv", 1, false},
+        {"_ZN9bluetooth5audio4aidl4a2dp11setup_codecERKNS0_4a2dp24ahal_codec_configurationE10RawAddress",
+         "_ZN9bluetooth5audio4aidl4a2dp13start_sessionEv",
+         "_ZN9bluetooth5audio4aidl4a2dp11end_sessionEv", 12, true},
+        {"_ZN9bluetooth5audio4a2dp11setup_codecERKNS1_24ahal_codec_configurationE10RawAddress",
+         "_ZN9bluetooth5audio4a2dp13start_sessionEv",
+         "_ZN9bluetooth5audio4a2dp11end_sessionEv", 11, true},
+        {"_ZN6vendor8mediatek9bluetooth5audio4a2dp11setup_codecERKN9bluetooth5audio4a2dp24ahal_codec_configurationE10RawAddress",
+         "_ZN6vendor8mediatek9bluetooth5audio4a2dp13start_sessionEv",
+         "_ZN6vendor8mediatek9bluetooth5audio4a2dp11end_sessionEv", 13, true},
     };
     bool resolved = false;
+    bool takes_addr = false;
     int layer = 0;
     for (const Trio& trio : trios) {
         void* s = nullptr;
@@ -397,6 +427,7 @@ void install_session_restart(uintptr_t base) {
             start_target = st;
             end_target = e;
             layer = trio.id;
+            takes_addr = trio.takes_addr;
             resolved = true;
             break;
         }
@@ -408,7 +439,8 @@ void install_session_restart(uintptr_t base) {
     void* targets[] = {start_target, end_target, setup_target};
     void* replacements[] = {reinterpret_cast<void*>(&observe_start_session),
                             reinterpret_cast<void*>(&observe_end_session),
-                            reinterpret_cast<void*>(&observe_setup_codec)};
+                            takes_addr ? reinterpret_cast<void*>(&observe_setup_codec_addr)
+                                       : reinterpret_cast<void*>(&observe_setup_codec)};
     void** backups[] = {&start_session_backup, &end_session_backup, &setup_codec_backup};
     constexpr size_t count = 3;
     for (size_t i = 0; i < count; ++i) {
@@ -443,10 +475,10 @@ bool route_codec_info(int32_t index, void* codec_id, uint8_t* caps, void* cfg,
         const uint64_t id = plugin->codec_id;
         memcpy(codec_id, &id, sizeof(id));
     }
-    // capability 缓冲区在调用方栈上，共 45 字节。init_capability
+    // capability 缓冲区在调用方栈上（HyperOS 45B，MTK 20B）。init_capability
     // 写入完整的 [0C][00][12字节CIE] 块，其余清零。
     if (caps) {
-        memset(caps, 0, kCodecInfoSize);
+        memset(caps, 0, codec_layout().codec_info_size);
         plugin->init_capability(caps);
     }
     if (cfg) {
@@ -499,7 +531,7 @@ bool route_set_codec_config(void* self, const uint8_t* peer, bool is_cap, uint8_
     if (!plugin->make_config(self, peer, config)) return accepted;
     memcpy(result, config, sizeof(config));
     if (logs_left(&vendor_logs)) {
-        info("set_config_result", static_cast<int>(is_cap), plugin->index);
+        info("set_config_result", static_cast<int>(is_cap), plugin_index(*plugin));
         info("set_config_bytes", config[7], config[8]);
     }
     return true;
@@ -819,6 +851,12 @@ void install_aidl_bypass(uintptr_t base) {
     int via = 0;
     if (resolve_symbols(g_image, base, query, 1) == 1 && target) {
         via = 1;  // 符号表 / MiniDebugInfo
+    } else if (stack_profile() == StackProfile::kMtkApi37) {
+        // MTK / AOSP Android 17 does not have MIUI's private reconfig bypass; never decode
+        // HyperOS static offsets against MTK machine code.
+        aidl_bypass_state = 3;
+        info("aidl_bypass_aosp_clean", 3, 0);
+        return;
     } else {
         target = resolve_aidl_target_by_call(base);
         if (target) via = 2;  // 调用点 BL 解码
@@ -862,6 +900,20 @@ void install_aidl_bypass(uintptr_t base) {
          static_cast<int>((reinterpret_cast<uintptr_t>(target) - base) & 0xFFFF));
 }
 
+void detect_stack_profile(uintptr_t base) {
+    void* hdt_status = nullptr;
+    void* mtk_setup = nullptr;
+    SymbolQuery queries[] = {
+        {"_ZN15A2dpCodecConfig12setHdtStatusEb", &hdt_status},
+        {"_ZN6vendor8mediatek9bluetooth5audio4a2dp11setup_codecERKN9bluetooth5audio4a2dp24ahal_codec_configurationE10RawAddress",
+         &mtk_setup},
+    };
+    resolve_symbols(g_image, base, queries, 2);
+    const bool mtk = (hdt_status != nullptr) || (mtk_setup != nullptr);
+    set_stack_profile(mtk ? StackProfile::kMtkApi37 : StackProfile::kDefault);
+    info("stack_profile", mtk ? 1 : 0, static_cast<int>(codec_layout().object_size));
+}
+
 // Keeps the codecs whose encoder could be loaded.
 size_t bind_codecs(const StackApi& stack) {
     const CodecPlugin* const* list = nullptr;
@@ -869,9 +921,17 @@ size_t bind_codecs(const StackApi& stack) {
     port_codecs(&list, &count);
     const CodecPlugin* usable[kMaxCodecs];
     size_t kept = 0;
+    const bool mtk = stack_profile() == StackProfile::kMtkApi37;
     for (size_t i = 0; i < count && kept < kMaxCodecs; ++i) {
+        const int32_t idx = plugin_index(*list[i]);
+        // On MediaTek Android 17, A2dpCodecs::init() places indices > 8 into ordered_sink_codecs_.
+        // Skip codecs whose index is outside the MTK source range (e.g., SSC=18, AAC-ELD=17).
+        if (mtk && idx > 8) {
+            info("codec_skipped_mtk", idx, 0);
+            continue;
+        }
         const bool bound = list[i]->bind(stack);
-        info("codec_bound", bound, list[i]->index);
+        info("codec_bound", bound, idx);
         if (bound) usable[kept++] = list[i];
     }
     set_codecs(usable, kept);
@@ -926,6 +986,7 @@ void install() {
     for (size_t i = 0; i < kQueries; ++i)
         if (!*queries[i].address) info("symbol_missing", static_cast<int>(i), 0);
     if (resolved != kQueries) return;
+    detect_stack_profile(image.base);
     if (bind_codecs({reinterpret_cast<Allocate>(allocate_target), g_image, image.base}) == 0) {
         info("no_codecs", 0, 0);
         return;
@@ -1016,6 +1077,10 @@ bool l2hc_select_allowed() {
 
 void set_l2hc_select_allowed(bool allowed) {
     __atomic_store_n(&l2hc_select_allowed_flag, allowed, __ATOMIC_RELAXED);
+}
+
+bool is_mtk_stack() {
+    return stack_profile() == StackProfile::kMtkApi37;
 }
 
 DolbyHalStage& spatial() { return stage; }

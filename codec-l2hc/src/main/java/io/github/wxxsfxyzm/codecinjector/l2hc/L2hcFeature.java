@@ -22,6 +22,7 @@ import io.github.libxposed.api.XposedModuleInterface;
 import io.github.wxxsfxyzm.codecinjector.core.BluetoothHost;
 import io.github.wxxsfxyzm.codecinjector.core.CodecFeature;
 import io.github.wxxsfxyzm.codecinjector.core.CodecInfo;
+import io.github.wxxsfxyzm.codecinjector.core.OriginOsCompat;
 import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
 
 /**
@@ -30,11 +31,11 @@ import io.github.wxxsfxyzm.codecinjector.core.PortRuntime;
  * 编码器。不需要配套 App、头部追踪或按设备开关。
  */
 public final class L2hcFeature implements CodecFeature {
-    // 16 是空闲的 UNKNOWN 源槽；5 是 LC3，19=LHDC V5，20=MIHC，21..29 是 sink。
-    // priority 必须与 native 侧注册槽位时用的值一致（l2hc_codec.cpp 的 1200000）：
-    // 写成 CODEC_PRIORITY_HIGHEST 会让栈改走 offload 选择路径，vendor 编码器收不到
-    // PCM，音频退化成普通 AAC。
-    static final CodecInfo CODEC = new CodecInfo(16, 0x0000004c37027dffL, "L2HC", 1200000);
+    // HyperOS 用 16（空闲 UNKNOWN 源槽）；vivo OriginOS 7 / MediaTek Android 17 用 5（空闲 LC3 源槽，
+    // 因 MTK A2dpCodecs::init 将 >8 的槽位归入 ordered_sink_codecs_）。
+    // priority 必须与 native 侧注册槽位时用的值一致（l2hc_codec.cpp 的 1200000）。
+    static final CodecInfo CODEC = new CodecInfo(
+            OriginOsCompat.l2hcCodecIndex(), 0x0000004c37027dffL, "L2HC", 1200000);
     // 2026-12-14 单变量开关：尊重耳机抢跑 SET_CONFIG 的结果，不再把非 L2HC 强切成 L2HC。
     // true（默认）= 强切关：耳机抢跑 AAC=用户关了 L2HC 开关=要 AAC；抢跑 L2HC=要 L2HC，均为预期。
     // false = 恢复旧强切基线（autoSelect conn+500 主动 setCodecConfigPreference），一键回退。
@@ -150,6 +151,7 @@ public final class L2hcFeature implements CodecFeature {
 
     @Override public void onBluetooth(BluetoothHost host) {
         registerQuality(host);
+        VivoSppBatteryGuard.install(host);
         HvsController.install(host, prefs);
         // 最小改动：每次连接确定性地选中 L2HC。ROM 通常会自己选它（优先级最高），
         // 但 Echo1 时序可能抖动，导致对方只提供 AAC（selectable= AAC）。

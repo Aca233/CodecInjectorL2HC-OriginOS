@@ -114,8 +114,9 @@ const port::CodecPlugin kPlugin{
     build_header,
     packet_timestamp,
     make_config_adapter,
-    true,  // needs_start_handle_fix: 仅 L2HC 需要 START 句柄重试修复
-    true,  // override_codec_info: L2HC 使用自己的 CodecId/caps/24-bit cfg
+    true,           // needs_start_handle_fix: 仅 L2HC 需要 START 句柄重试修复
+    true,           // override_codec_info: L2HC 使用自己的 CodecId/caps/24-bit cfg
+    &active_index,  // HyperOS=16, MediaTek Android 17 (vivo OriginOS 7)=5
 };
 }  // namespace
 

@@ -20,3 +20,8 @@ Java_io_github_wxxsfxyzm_codecinjector_core_NativeBridge_nativeSetPitch(JNIEnv*,
                                                                          jfloat radians) {
     port::spatial().set_pitch(radians);
 }
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jboolean JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_core_NativeBridge_nativeIsMtkStack(JNIEnv*, jclass) {
+    return port::is_mtk_stack() ? JNI_TRUE : JNI_FALSE;
+}

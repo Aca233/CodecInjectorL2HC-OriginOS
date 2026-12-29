@@ -181,16 +181,16 @@ uint8_t* resolve_pending_incoming(const port::StackApi& stack, void* hh_open,
     uintptr_t open_refs[kMaxBssRefs];
     uintptr_t connect_refs[kMaxBssRefs];
     const int nc = collect_writable_refs(
-        reinterpret_cast<uintptr_t>(cancel_pending), 0x150, ranges, range_count,
+        reinterpret_cast<uintptr_t>(cancel_pending), 0x1c0, ranges, range_count,
         cancel_refs, kMaxBssRefs);
     const int nr = collect_writable_refs(
-        reinterpret_cast<uintptr_t>(reject_incoming), 0x300, ranges, range_count,
+        reinterpret_cast<uintptr_t>(reject_incoming), 0x340, ranges, range_count,
         reject_refs, kMaxBssRefs);
     const int no = collect_writable_refs(
-        reinterpret_cast<uintptr_t>(hh_open), 0x480, ranges, range_count,
+        reinterpret_cast<uintptr_t>(hh_open), 0x880, ranges, range_count,
         open_refs, kMaxBssRefs);
     const int nb = collect_writable_refs(
-        reinterpret_cast<uintptr_t>(btif_connect), 0x900, ranges, range_count,
+        reinterpret_cast<uintptr_t>(btif_connect), 0xa00, ranges, range_count,
         connect_refs, kMaxBssRefs);
     port::info("hvs_hid_pending_scan", nc * 1000 + nr,
                no * 1000 + nb);

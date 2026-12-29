@@ -752,17 +752,25 @@ final class HvsLinkGuard {
     }
 
     /**
-     * 动态解析 HidHostService 保存 InputDevice 的 Map 字段：优先取唯一 Map 字段；
-     * 若存在多个，则只接受当前键中包含 BluetoothDevice 的唯一候选，否则 fail-closed（极昼D）。
+     * 动态解析 HidHostService 保存 InputDevice 的 Map 字段：
+     * 1) 优先匹配 AOSP 标准字段名 mInputDevices（修复 vivo/MTK 新增 mHidHostConnectTimes /
+     *    mRetryMap 后存在 3 个空 Map 导致首连误判歧义、触发 nativeDisconnect 断掉 IMU 的问题）；
+     * 2) 其次取唯一 Map 字段；
+     * 3) 若存在多个未知 Map，则只接受当前键中包含 BluetoothDevice 的唯一候选，否则 fail-closed。
      */
-    private static Field resolveInputDevicesField(Object service, Class<?> cls) {
+    static Field resolveInputDevicesField(Object service, Class<?> cls) {
         Field cached = hidInputDevicesField;
         if (cached != null && cached.getDeclaringClass().isAssignableFrom(cls)) return cached;
         List<Field> mapFields = new ArrayList<>();
         for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
             for (Field f : c.getDeclaredFields()) {
                 if (Modifier.isStatic(f.getModifiers())) continue;
-                if (Map.class.isAssignableFrom(f.getType())) mapFields.add(f);
+                if (!Map.class.isAssignableFrom(f.getType())) continue;
+                if ("mInputDevices".equals(f.getName())) {
+                    hidInputDevicesField = f;
+                    return f;
+                }
+                mapFields.add(f);
             }
         }
         if (mapFields.size() == 1) {

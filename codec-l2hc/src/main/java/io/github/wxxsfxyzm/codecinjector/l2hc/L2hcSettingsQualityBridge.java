@@ -3,7 +3,6 @@ package io.github.wxxsfxyzm.codecinjector.l2hc;
 
 import android.app.BroadcastOptions;
 import android.bluetooth.BluetoothCodecConfig;
-import android.bluetooth.BluetoothCodecType;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -38,15 +37,18 @@ final class L2hcSettingsQualityBridge {
     private static final String TAG = "CodecInjectorSettings";
     private static final String KEY = "bluetooth_a2dp_l2hc_bitrate_mode";
     private static final String LDAC_KEY = "bluetooth_select_a2dp_ldac_playback_quality";
+    private static final String LDAC_KEY_AOSP = "bluetooth_a2dp_ldac_playback_quality";
     private static final String SSC_KEY = "bluetooth_a2dp_ssc_bitrate_mode";
     private static final String CATEGORY_KEY = "debug_networking_category";
     private static final String CODEC_CONTROLLER =
             "com.android.settings.development.BluetoothAudioCodecPreferenceController";
     private static final String CONTROLLER_BASE =
             "com.android.settings.development.AbstractBluetoothA2dpPreferenceController";
+    private static final String EXTENSIBLE_CODEC_CONTROLLER =
+            "com.android.settings.development.bluetooth.BluetoothCodecListPreferenceController";
     private static final String DROPDOWN =
             "com.android.settingslib.miuisettings.preference.miuix.DropDownPreference";
-    private static final long L2HC_CODEC_ID = 0x0000004c37027dffL;
+    private static final String LIST_PREFERENCE = "androidx.preference.ListPreference";
 
     private static Object preference;
     private static int mode;
@@ -59,6 +61,15 @@ final class L2hcSettingsQualityBridge {
     }
 
     static void install(XposedInterface xposed, ClassLoader loader) throws ReflectiveOperationException {
+        try {
+            installHyperOs(xposed, loader);
+        } catch (ClassNotFoundException ignored) {
+            installExtensible(xposed, loader);
+        }
+    }
+
+    private static void installHyperOs(XposedInterface xposed, ClassLoader loader)
+            throws ReflectiveOperationException {
         Class<?> controllerClass = Class.forName(CODEC_CONTROLLER, false, loader);
         Class<?> baseClass = Class.forName(CONTROLLER_BASE, false, loader);
         Class<?> screenClass = Class.forName("androidx.preference.PreferenceScreen", false, loader);
@@ -77,12 +88,47 @@ final class L2hcSettingsQualityBridge {
                 .intercept(chain -> {
                     Object result = chain.proceed();
                     BluetoothCodecConfig config = (BluetoothCodecConfig) chain.getArg(0);
-                    BluetoothCodecType type = config == null ? null : config.getExtendedCodecType();
-                    l2hc = type != null && type.getCodecId() == L2HC_CODEC_ID;
+                    l2hc = L2hcFeature.CODEC.matches(config);
                     refresh();
                     return result;
                 });
-        Log.w(TAG, "stage=l2hc_settings_quality event=installed");
+        Log.w(TAG, "stage=l2hc_settings_quality event=installed mode=hyperos");
+    }
+
+    /**
+     * OriginOS 7 / Android 15-17 Developer Options uses BluetoothCodecListPreferenceController
+     * with standard androidx.preference.ListPreference widgets instead of MIUI's DropDownPreference.
+     */
+    private static void installExtensible(XposedInterface xposed, ClassLoader loader)
+            throws ReflectiveOperationException {
+        Class<?> controllerClass = Class.forName(EXTENSIBLE_CODEC_CONTROLLER, false, loader);
+        Class<?> screenClass = Class.forName("androidx.preference.PreferenceScreen", false, loader);
+        Class<?> prefClass = Class.forName("androidx.preference.Preference", false, loader);
+        Method display = controllerClass.getDeclaredMethod("displayPreference", screenClass);
+        Method updateState = controllerClass.getDeclaredMethod("updateState", prefClass);
+        Method getCurrentConfig = controllerClass.getDeclaredMethod("getCurrentCodecConfig");
+        getCurrentConfig.setAccessible(true);
+        xposed.hook(display).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    schedule(chain.getArg(0), loader, 0);
+                    return result;
+                });
+        xposed.hook(updateState).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    try {
+                        BluetoothCodecConfig config =
+                                (BluetoothCodecConfig) getCurrentConfig.invoke(chain.getThisObject());
+                        l2hc = L2hcFeature.CODEC.matches(config);
+                        refresh();
+                    } catch (Throwable error) {
+                        Log.w(TAG, "stage=l2hc_settings_quality event=update_state_error error="
+                                + error);
+                    }
+                    return result;
+                });
+        Log.w(TAG, "stage=l2hc_settings_quality event=installed mode=extensible");
     }
 
     private static void schedule(Object screen, ClassLoader loader, int attempt) {
@@ -113,7 +159,15 @@ final class L2hcSettingsQualityBridge {
         // 直接取 LDAC+2 又会和下一个原兄弟项同 order。因此这里统一重排整个分组：
         // 保持其它项相对顺序不变，把本项严格放在 SSC（缺失时 LDAC）之后（极昼D）。
         Object ldac = find.invoke(screen, LDAC_KEY);
-        Object group = find.invoke(screen, CATEGORY_KEY);
+        if (ldac == null) ldac = find.invoke(screen, LDAC_KEY_AOSP);
+        Object group = null;
+        if (ldac != null) {
+            try {
+                group = ldac.getClass().getMethod("getParent").invoke(ldac);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (group == null) group = find.invoke(screen, CATEGORY_KEY);
         if (ldac == null || group == null) {
             throw new IllegalStateException("ldac_or_category_missing ldac="
                     + (ldac != null) + " group=" + (group != null));
@@ -123,11 +177,25 @@ final class L2hcSettingsQualityBridge {
         Object target = existing;
         boolean created = false;
         if (target == null) {
-            Class<?> dropdown = Class.forName(DROPDOWN, false, loader);
-            target = dropdown.getConstructor(Context.class).newInstance(context);
+            Class<?> widgetClass;
+            boolean isDialogList = false;
+            try {
+                widgetClass = Class.forName(DROPDOWN, false, loader);
+            } catch (ClassNotFoundException ignored) {
+                widgetClass = Class.forName(LIST_PREFERENCE, false, loader);
+                isDialogList = true;
+            }
+            target = widgetClass.getConstructor(Context.class).newInstance(context);
             Class<?> c = target.getClass();
             c.getMethod("setKey", String.class).invoke(target, KEY);
             c.getMethod("setTitle", CharSequence.class).invoke(target, "蓝牙音频 L2HC 编解码器：播放质量");
+            if (isDialogList) {
+                try {
+                    c.getMethod("setDialogTitle", CharSequence.class)
+                            .invoke(target, "蓝牙音频 L2HC 编解码器：播放质量");
+                } catch (Throwable ignored) {
+                }
+            }
             c.getMethod("setPersistent", boolean.class).invoke(target, false);
             c.getMethod("setEntryValues", CharSequence[].class)
                     .invoke(target, (Object) new CharSequence[] {"0", "1", "2", "3", "4"});

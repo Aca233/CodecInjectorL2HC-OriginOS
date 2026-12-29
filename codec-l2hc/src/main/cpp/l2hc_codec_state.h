@@ -7,12 +7,18 @@
 
 #include <stdint.h>
 
+#include "a2dp_types.h"
+
 namespace l2hc {
 
-// 源 codec 槽位。16 在这版栈上是空闲的 UNKNOWN 源索引
-// （17=AAC-ELD、18=SSC 是我们的；21..29 是 sink 槽）。
-// 保持单一常量，便于在别的 ROM 上适配时只改一处。
+// 源 codec 槽位：HyperOS 用空闲 UNKNOWN 源槽 16；MediaTek Android 17 (vivo OriginOS 7)
+// 因 A2dpCodecs::init 将 idx > 8 放入 ordered_sink_codecs_，必须使用空闲源槽 5 (LC3)。
 constexpr int32_t kIndex = 16;
+constexpr int32_t kIndexMtk = 5;
+
+inline int32_t active_index() {
+    return port::stack_profile() == port::StackProfile::kMtkApi37 ? kIndexMtk : kIndex;
+}
 
 bool init_codec(void* object);
 bool set_peer_capability(void* object, const uint8_t* peer);

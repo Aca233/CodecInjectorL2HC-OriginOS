@@ -11,15 +11,25 @@
 
 namespace port::codec_object {
 
-// btav_a2dp_codec_config_t blocks: codec type, priority, sample rate, bits per sample, channel mode.
+// Default (HyperOS) btav_a2dp_codec_config_t block offsets; retained for existing tests/codecs.
 constexpr size_t kCurrent = 0x60;
 constexpr size_t kLocal = 0x98;
 constexpr size_t kSelectable = 0xd0;
 constexpr size_t kUser = 0x108;
-// Codec information elements (kCodecInfoSize each).
+// Codec information elements (codec_layout().codec_info_size each).
 constexpr size_t kOta = 0x178;
 constexpr size_t kPeerCapability = 0x1a5;
 constexpr size_t kPeerConfig = 0x1d2;
+
+// Active-stack offsets selected at runtime (HyperOS vs MediaTek Android 17).
+inline size_t off_current() { return codec_layout().current; }
+inline size_t off_local() { return codec_layout().local; }
+inline size_t off_selectable() { return codec_layout().selectable; }
+inline size_t off_user() { return codec_layout().user; }
+inline size_t off_ota() { return codec_layout().ota; }
+inline size_t off_peer_capability() { return codec_layout().peer_capability; }
+inline size_t off_peer_config() { return codec_layout().peer_config; }
+inline size_t info_size() { return codec_layout().codec_info_size; }
 
 // BluetoothCodecConfig sample-rate bits (AOSP SAMPLE_RATE_*).
 constexpr uint32_t kRate44100 = 0x01;
@@ -59,10 +69,12 @@ inline void set_audio(void* object, size_t offset, int32_t index, uint32_t rates
     set_u32(object, offset + 16, channels);
 }
 
-// Copies a codec information element of `size` bytes, zero-filling the rest.
+// Copies a codec information element of `size` bytes, zero-filling the rest up to the active
+// stack's AVDT_CODEC_SIZE (45B on HyperOS, 20B on MediaTek Android 17).
 inline void set_info(uint8_t* target, const uint8_t* source, size_t size) {
-    memset(target, 0, kCodecInfoSize);
-    memcpy(target, source, size < kCodecInfoSize ? size : kCodecInfoSize);
+    const size_t limit = codec_layout().codec_info_size;
+    memset(target, 0, limit);
+    memcpy(target, source, size < limit ? size : limit);
 }
 
 }  // namespace port::codec_object

@@ -7,6 +7,7 @@ add_library(codec_l2hc STATIC
     l2hc_codec_state.cpp
     l2hc_codec_table.cpp
     l2hc_vendor.cpp
+    memfd_dlopen.cpp
     hvs_stage.cpp
     l2hc_interface.cpp
     l2hc_packet.cpp

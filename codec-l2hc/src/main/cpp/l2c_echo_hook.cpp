@@ -10,6 +10,7 @@
 #include "l2c_echo_rsp.h"
 #include "l2c_echo_state.h"
 #include "l2c_sdp_forge.h"
+#include "l2c_signaling_filter.h"
 #include "port_api.h"
 
 namespace l2hc {
@@ -28,15 +29,33 @@ using FindLcbByBd = void* (*)(const void*, int);
 //                   tAVDT_CTRL* ctrl, uint8 scb_index)  -- AVDTP link-up,
 // 足够早，能在 GET_CAPABILITIES 之前注入我们的 Echo1。
 using AvdtConnCb = void (*)(uint8_t, const void*, uint8_t, void*, uint8_t);
+// MTK/AOSP raw L2CAP signaling transport fallback (used when MIUI's l2c_echo_data_cb is absent):
+// process_l2cap_cmd(tL2C_LCB* p_lcb, uint8_t* p, uint16_t pkt_len)
+using ProcessL2capCmd = void (*)(void*, uint8_t*, uint16_t);
+// l2cu_build_header(tL2C_LCB* p_lcb, uint16_t len, uint8_t cmd, uint8_t id) -> BT_HDR*
+using BuildL2cHeader = void* (*)(void*, uint16_t, uint8_t, uint8_t);
+// l2c_link_check_send_pkts(tL2C_LCB* p_lcb, uint16_t local_cid, BT_HDR* p_buf)
+using LinkCheckSendPkts = void (*)(void*, uint16_t, void*);
 
 constexpr char kSymDataCb[] = "_ZL16l2c_echo_data_cbRK10RawAddresstPhh";
 constexpr char kSymSendReq[] = "_Z23l2cu_send_peer_echo_reqP8tL2C_LCBPht";
 constexpr char kSymResponse[] = "_ZL17l2c_echo_responseRK10RawAddressiPht";
 constexpr char kSymFindLcb[] = "_Z24l2cu_find_lcb_by_bd_addrRK10RawAddress13tBT_TRANSPORT";
 constexpr char kSymConnCb[] = "_Z17bta_av_conn_cbackhRK10RawAddresshP10tAVDT_CTRLh";
+constexpr char kSymProcessL2capCmd[] = "_ZL17process_l2cap_cmdP8tL2C_LCBPht";
+constexpr char kSymBuildHeader[] = "_ZL17l2cu_build_headerP8tL2C_LCBthh";
+constexpr char kSymLinkCheckSendPkts[] = "_Z24l2c_link_check_send_pktsP8tL2C_LCBtP6BT_HDR";
+
+// Verified against vivo X300 (MTK Android 17) libbluetooth_jni.so disassembly:
+//   l2cu_find_lcb_by_bd_addr compares remote_bd_addr at p_lcb + 0x48
+//   l2cu_build_header writes 4B signaling header at BT_HDR+0x10..0x13, payload starts at +0x14
+constexpr size_t kMtkLcbBdAddrOffset = 0x48;
+constexpr size_t kMtkL2cPayloadOffset = 0x14;
+constexpr uint16_t kMtkMaxEchoPayload = 640;
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_installed{false};
+std::atomic<uint8_t> g_mtk_echo_id{1};
 
 // 配对期握手包（SDP 0xFE35 注入 + msgid 1/35/17/44/45）恒发送：
 // 这是 HIECHO 握手本体，不是可关实验。2026-12-11 22:30 移除 kPairingFramesOn
@@ -47,6 +66,10 @@ SendPeerReq send_peer_req = nullptr;
 EchoResponse echo_response = nullptr;
 FindLcbByBd find_lcb_by_bd = nullptr;
 AvdtConnCb original_conn_cb = nullptr;
+ProcessL2capCmd original_process_l2cap_cmd = nullptr;
+BuildL2cHeader mtk_build_header = nullptr;
+LinkCheckSendPkts mtk_send_pkts = nullptr;
+bool use_mtk_raw_transport = false;
 
 State state;
 
@@ -95,8 +118,14 @@ constexpr unsigned kMaxCapAsks = 2;
 constexpr uint8_t kAvdtConnectEvt = 0x10;
 constexpr uint8_t kAvdtDisconnectEvt = 0x11;
 
-bool send_request(const uint8_t* bd, const uint8_t* frame, int len) {
-    if (!send_peer_req || !find_lcb_by_bd || !bd || len <= 0) return false;
+uint8_t next_mtk_echo_id() {
+    uint8_t id = g_mtk_echo_id.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0) id = g_mtk_echo_id.fetch_add(1, std::memory_order_relaxed);
+    return id ? id : 1;
+}
+
+void* resolve_lcb(const uint8_t* bd) {
+    if (!find_lcb_by_bd || !bd) return nullptr;
     // tBT_TRANSPORT_BR_EDR = 1。按地址解析 lcb，而不是去读 lcb+0x38：不依赖结构体布局。
     void* lcb = find_lcb_by_bd(bd, 1);
     if (!lcb) {
@@ -113,6 +142,39 @@ bool send_request(const uint8_t* bd, const uint8_t* frame, int len) {
             }
         }
     }
+    return lcb;
+}
+
+bool mtk_send_l2cap_echo(void* lcb, uint8_t cmd_code, uint8_t id,
+                         const uint8_t* data, uint16_t len) {
+    if (!lcb || !mtk_build_header || !mtk_send_pkts || !data ||
+        len == 0 || len > kMtkMaxEchoPayload) {
+        return false;
+    }
+    void* buf = mtk_build_header(lcb, len, cmd_code, id);
+    if (!buf) return false;
+    memcpy(static_cast<uint8_t*>(buf) + kMtkL2cPayloadOffset, data, len);
+    mtk_send_pkts(lcb, 0, buf);
+    return true;
+}
+
+bool send_echo_response(const uint8_t* bd, void* lcb_hint, uint16_t id,
+                        const uint8_t* frame, uint16_t len) {
+    if (use_mtk_raw_transport) {
+        void* lcb = lcb_hint ? lcb_hint : resolve_lcb(bd);
+        return mtk_send_l2cap_echo(lcb, kL2capCmdEchoRsp,
+                                   static_cast<uint8_t>(id & 0xFFu), frame, len);
+    }
+    if (!echo_response || !bd) return false;
+    echo_response(bd, static_cast<int>(id), frame, len);
+    return true;
+}
+
+bool send_request(const uint8_t* bd, const uint8_t* frame, int len) {
+    if (!find_lcb_by_bd || !bd || len <= 0) return false;
+    if (!use_mtk_raw_transport && !send_peer_req) return false;
+    if (use_mtk_raw_transport && (!mtk_build_header || !mtk_send_pkts)) return false;
+    void* lcb = resolve_lcb(bd);
     static std::atomic<bool> missing_logged{false};
     if (!lcb) {
         // 没有 LCB 时每 10 ms 发包 tick 都会走到这里；只记录首次，成功后复位，
@@ -122,7 +184,14 @@ bool send_request(const uint8_t* bd, const uint8_t* frame, int len) {
         return false;
     }
     missing_logged.store(false, std::memory_order_relaxed);
-    send_peer_req(lcb, const_cast<uint8_t*>(frame), static_cast<uint16_t>(len));
+    if (use_mtk_raw_transport) {
+        if (!mtk_send_l2cap_echo(lcb, kL2capCmdEchoReq, next_mtk_echo_id(),
+                                 frame, static_cast<uint16_t>(len))) {
+            return false;
+        }
+    } else {
+        send_peer_req(lcb, const_cast<uint8_t*>(frame), static_cast<uint16_t>(len));
+    }
     state.note_tx(frame, static_cast<size_t>(len));
     port::info("echo_req_sent", len, frame[1]);
     return true;
@@ -232,25 +301,23 @@ void note_peer_sids(Link* lk, const uint8_t* value, size_t vl) {
     port::info("echo_peer_sids", static_cast<int>(vl), has9 ? 1 : 0);
 }
 
-void hook_data_cb(const void* addr, uint16_t len, uint8_t* data, uint16_t id) {
-    const uint8_t* bd = static_cast<const uint8_t*>(addr);
+bool handle_echo_frame(const uint8_t* bd, void* lcb_hint, uint16_t len,
+                       const uint8_t* data, uint16_t id) {
     bool handled = false;
-
-    if (g_enabled.load(std::memory_order_relaxed) && data && len > 2) {
-                // 在栈的回声表里回环的、我们自己发出的帧，要在它们引发无限请求/响应风暴之前丢弃。
-                //
+    if (g_enabled.load(std::memory_order_relaxed) && bd && data && len > 2) {
+        // 在栈的回声表里回环的、我们自己发出的帧，要在它们引发无限请求/响应风暴之前丢弃。
         if (data[0] == kReqMagic && state.is_own_echo(data, len)) {
             port::info("echo_own_dropped", id, len);
-            handled = true;  // 吞掉：也不回喂给栈
+            handled = true;
         } else if (data[0] == kRspMagic) {
-                        // 诊断：尽早记录每条入站响应（a=(svc<<8|cmd)，b=len）。
+            // 诊断：尽早记录每条入站响应（a=(svc<<8|cmd)，b=len）。
             if (state.rsp_total() < 40)
                 port::info("echo_rx_rsp", (data[1] << 8) | data[2], len);
             state.note_rsp();
             Link* lk = state.link(bd, true, now_ms());
 
-                        // 对方应答我们自己的 svc 1 / cmd 1 能力请求：这就是放行
-                        // msgid 35 的那一半。
+            // 对方应答我们自己的 svc 1 / cmd 1 能力请求：这就是放行
+            // msgid 35 的那一半。
             if (lk && data[1] == kSvcServiceCap && data[2] == kCmdServiceCap) {
                 const size_t plen = static_cast<size_t>(len) - 5;
                 if (plen >= 3) {
@@ -262,8 +329,7 @@ void hook_data_cb(const void* addr, uint16_t len, uint8_t* data, uint16_t id) {
                 port::info("echo_cap_acked", static_cast<int>(len), 1);
             }
 
-                        // 对方应答我们自己的 Echo1 请求：若带有数据块，说明交换完成。
-                        //
+            // 对方应答我们自己的 Echo1 请求：若带有数据块，说明交换完成。
             Echo1 peer{};
             if (decode_peer_echo1(data, len, &peer) == 0) {
                 if (lk) {
@@ -275,40 +341,41 @@ void hook_data_cb(const void* addr, uint16_t len, uint8_t* data, uint16_t id) {
                 port::info("echo_negotiated_rsp", id, peer.product);
             }
 
-                        // msgid 35 的门控在这里也要跑一遍：我们的问题被应答，
-                        // 就是该发它的时候了。
+            // msgid 35 的门控在这里也要跑一遍：我们的问题被应答，
+            // 就是该发它的时候了。
             desc_tick(lk);
+            handled = true;
         } else if (data[0] == kReqMagic) {
-                        // 诊断：尽早记录每条入站请求（a=(magic<<8|svc)，b=(cmd<<8|len_lo)）。
+            // 诊断：尽早记录每条入站请求（a=(magic<<8|svc)，b=(cmd<<8|len_lo)）。
             if (state.req_total() < 40)
                 port::info("echo_rx_req", (data[0] << 8) | data[1], (data[2] << 8) | (len & 0xFF));
             Link* lk = state.link(bd, true, now_ms());
             if (lk) {
                 lk->seen = true;
                 ++lk->req;
-                        // 第一帧 Hiecho：耳机刚做完它的 SDP 查询（什么也没查到），
-                        // AVDTP 还没开始。这是唯一还能改变耳机通告内容的时刻，
-                        // 所以往手机的 SDP 数据库里补一条 0xFE35 记录。
+                // 第一帧 Hiecho：耳机刚做完它的 SDP 查询（什么也没查到），
+                // AVDTP 还没开始。这是唯一还能改变耳机通告内容的时刻，
+                // 所以往手机的 SDP 数据库里补一条 0xFE35 记录。
                 if (lk->req == 1) sdp_forge_trigger();
             }
             state.note_req();
 
-                        // 应答体。规则全部来自 l2c_echo_rsp.cpp，逐条对着
-                        // 华为真机与老项目的抓包核过。Echo1 的应答也在这里，
-                        // 不另开一条路 —— 同一帧只能有一个应答。
+            // 应答体。规则全部来自 l2c_echo_rsp.cpp，逐条对着
+            // 华为真机与老项目的抓包核过。Echo1 的应答也在这里，
+            // 不另开一条路 —— 同一帧只能有一个应答。
             if (len > 5) {
                 const size_t plen = static_cast<size_t>(len) - 5;
                 RspRule rule = kRuleNone;
                 const int blen = build_rsp(&state, lk, data[1], data[2], data + 3,
                                            plen, s_payload, sizeof(s_payload),
                                            &rule);
-                if (blen > 0 && echo_response && bd) {
+                if (blen > 0) {
                     const int rlen = build_response(data, s_payload,
                                                     static_cast<size_t>(blen),
                                                     s_response, sizeof(s_response));
-                    if (rlen > 0) {
-                        echo_response(bd, static_cast<int>(id), s_response,
-                                      static_cast<uint16_t>(rlen));
+                    if (rlen > 0 &&
+                        send_echo_response(bd, lcb_hint, id, s_response,
+                                           static_cast<uint16_t>(rlen))) {
                         state.note_tx(s_response, static_cast<size_t>(rlen));
                         if (rule == kRuleEcho1 && s_echo_logs < 8) {
                             ++s_echo_logs;
@@ -332,40 +399,62 @@ void hook_data_cb(const void* addr, uint16_t len, uint8_t* data, uint16_t id) {
                 }
             }
 
-                        // 我们的能力请求：问对端实现了哪些 SID。
-                        // 华为从 ACL_CONNECTED 广播里就发这条（比耳机先开口），
-                        // 老项目是在应答耳机的请求之后再问。两种顺序都成，
-                        // 这里先在 AVDTP 建链时问过一次（见 hook_conn_cb），
-                        // 没被应答就再问一次。
+            // 我们的能力请求：问对端实现了哪些 SID。
             if (lk && !lk->cap_acked && lk->cap_asks < kMaxCapAsks &&
                 data[1] == kSvcServiceCap && data[2] == kCmdServiceCap) {
                 cap_send(lk, s_out, sizeof(s_out));
             }
 
-                        // 音频 SDP 交换完成后，华为会发自己的 msgid 45 请求并
-                        // 注册回调。我们照做。
+            // 音频 SDP 交换完成后，华为会发自己的 msgid 45 请求并
+            // 注册回调。我们照做。
             if (lk && lk->negotiated) audio_cap_req_send(lk);
 
-                        // 如果我们还没发过言，就轮到自己：耳机只有在手机发出
-                        // Echo1 之后才会启动 codec 发现。
+            // 如果我们还没发过言，就轮到自己：耳机只有在手机发出
+            // Echo1 之后才会启动 codec 发现。
             if (lk && lk->seen && !lk->negotiated && !lk->sent_sdp) {
                 int qlen = build_echo1_request(s_request, sizeof(s_request),
-                                                kDefaultEcho1);
+                                               kDefaultEcho1);
                 if (qlen > 0) {
                     lk->sent_sdp = true;
                     send_request(bd, s_request, qlen);
                 }
             }
 
-                        // msgid 35 的门控。
+            // msgid 35 的门控。
             desc_tick(lk);
+            handled = true;
         }
     }
+    return handled;
+}
 
-        // 始终转发给原回调，让栈自身的 JNI 回声传递继续工作。
-        //
+void hook_data_cb(const void* addr, uint16_t len, uint8_t* data, uint16_t id) {
+    const uint8_t* bd = static_cast<const uint8_t*>(addr);
+    (void)handle_echo_frame(bd, nullptr, len, data, id);
+    // 始终转发给原回调，让栈自身的 JNI 回声传递继续工作。
     if (original_data_cb) original_data_cb(addr, len, data, id);
-    (void)handled;
+}
+
+void hook_process_l2cap_cmd(void* p_lcb, uint8_t* p, uint16_t pkt_len) {
+    if (!g_enabled.load(std::memory_order_relaxed) || !p_lcb || !p || pkt_len < 4) {
+        if (original_process_l2cap_cmd) original_process_l2cap_cmd(p_lcb, p, pkt_len);
+        return;
+    }
+    const uint8_t* bd = static_cast<const uint8_t*>(p_lcb) + kMtkLcbBdAddrOffset;
+    uint8_t passthrough[672];
+    uint16_t passthrough_len = 0;
+    const size_t extracted = split_l2cap_signaling_pdu(
+        p, pkt_len, passthrough, sizeof(passthrough), &passthrough_len,
+        [bd, p_lcb](uint8_t /*code*/, uint8_t id, const uint8_t* payload, uint16_t cmd_len) {
+            handle_echo_frame(bd, p_lcb, cmd_len, payload, id);
+        });
+    if (extracted == 0) {
+        if (original_process_l2cap_cmd) original_process_l2cap_cmd(p_lcb, p, pkt_len);
+        return;
+    }
+    if (passthrough_len > 0 && original_process_l2cap_cmd) {
+        original_process_l2cap_cmd(p_lcb, passthrough, passthrough_len);
+    }
 }
 
 // AVDTP 链路建立时的主动 Echo1。被动路径要等对方先开口（lk->seen），这会把我们的 SDP 交换 ——
@@ -443,42 +532,65 @@ bool install(const port::StackApi& stack) {
     void* response = nullptr;
     void* find_lcb = nullptr;
     void* conn_cb = nullptr;
+    void* proc_cmd = nullptr;
+    void* build_hdr = nullptr;
+    void* send_pkts = nullptr;
     port::SymbolQuery queries[] = {
         {kSymDataCb, &data_cb},
         {kSymSendReq, &send_req},
         {kSymResponse, &response},
         {kSymFindLcb, &find_lcb},
         {kSymConnCb, &conn_cb},
+        {kSymProcessL2capCmd, &proc_cmd},
+        {kSymBuildHeader, &build_hdr},
+        {kSymLinkCheckSendPkts, &send_pkts},
     };
     constexpr size_t kQueryCount = sizeof(queries) / sizeof(queries[0]);
-        // conn_cback 是可选的：栈版本隐藏时主动 Echo1 降级，
-        // 但被动握手与其余路径仍然工作。
     size_t found = port::resolve_symbols(stack.image, stack.base, queries, kQueryCount);
     port::info("echo_symbols", static_cast<int>(found), static_cast<int>(kQueryCount));
-        // 四个核心符号必须解析成功；缺一个就无法维持被动握手。
-        //
+
+    bool transport_ready = false;
     if (data_cb && send_req && response && find_lcb) {
         send_peer_req = reinterpret_cast<SendPeerReq>(send_req);
         echo_response = reinterpret_cast<EchoResponse>(response);
         find_lcb_by_bd = reinterpret_cast<FindLcbByBd>(find_lcb);
+        use_mtk_raw_transport = false;
 
         void* backup = nullptr;
         if (port::add_hook(data_cb, reinterpret_cast<void*>(&hook_data_cb),
                            &backup) == 0 && backup) {
             original_data_cb = reinterpret_cast<EchoDataCb>(backup);
+            transport_ready = true;
+            port::info("echo_transport", 1, 0);  // 1 = HyperOS/MIUI l2c_echo_data_cb
         } else {
-            port::info("echo_hook_failed", 0, 0);
+            port::info("echo_hook_failed", 1, 0);
+        }
+    } else if (proc_cmd && build_hdr && send_pkts && find_lcb) {
+        mtk_build_header = reinterpret_cast<BuildL2cHeader>(build_hdr);
+        mtk_send_pkts = reinterpret_cast<LinkCheckSendPkts>(send_pkts);
+        find_lcb_by_bd = reinterpret_cast<FindLcbByBd>(find_lcb);
+        use_mtk_raw_transport = true;
+
+        void* backup = nullptr;
+        if (port::add_hook(proc_cmd, reinterpret_cast<void*>(&hook_process_l2cap_cmd),
+                           &backup) == 0 && backup) {
+            original_process_l2cap_cmd = reinterpret_cast<ProcessL2capCmd>(backup);
+            transport_ready = true;
+            port::info("echo_transport", 2, 0);  // 2 = MTK/AOSP process_l2cap_cmd raw L2CAP
+        } else {
+            use_mtk_raw_transport = false;
+            port::info("echo_hook_failed", 2, 0);
         }
     }
 
-        // AVDTP 链路建立时挂主动 Echo1。与被动路径独立安装：
-        // 即便 data_cb 挂钩失败，一个较早的 Echo1 仍可能有用。
-    if (conn_cb && send_peer_req && find_lcb_by_bd) {
+    // AVDTP 链路建立时挂主动 Echo1。
+    if (conn_cb && find_lcb_by_bd &&
+        (use_mtk_raw_transport ? (mtk_build_header && mtk_send_pkts) : (send_peer_req != nullptr))) {
         void* conn_backup = nullptr;
         if (port::add_hook(conn_cb, reinterpret_cast<void*>(&hook_conn_cb),
                            &conn_backup) == 0 && conn_backup) {
             original_conn_cb = reinterpret_cast<AvdtConnCb>(conn_backup);
-            port::info("echo_conn_installed", 0, 0);
+            port::info("echo_conn_installed", use_mtk_raw_transport ? 2 : 1, 0);
         } else {
             port::info("echo_conn_hook_failed", 0, 0);
         }
@@ -493,9 +605,8 @@ bool install(const port::StackApi& stack) {
     sdp_forge_start_early();
 
     g_installed.store(true);
-    port::info("echo_installed", 0, 0);
-        // 仅当数据通道至少已就绪时才安装。
-    return send_peer_req != nullptr && find_lcb_by_bd != nullptr;
+    port::info("echo_installed", transport_ready ? 1 : 0, use_mtk_raw_transport ? 2 : 1);
+    return transport_ready;
 }
 
 void set_enabled(bool enabled) {

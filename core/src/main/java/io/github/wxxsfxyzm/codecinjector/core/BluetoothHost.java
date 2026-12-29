@@ -61,9 +61,28 @@ public final class BluetoothHost {
     public Object a2dpService() throws ReflectiveOperationException {
         Class<?> adapterClass = Class.forName("com.android.bluetooth.btservice.AdapterService", false,
                 classLoader);
-        Object adapter = adapterClass.getMethod("deprecatedGetAdapterService").invoke(null);
-        Optional<?> a2dp = (Optional<?>) adapterClass.getMethod("getA2dpService").invoke(adapter);
-        return a2dp.orElseThrow();
+        Object adapter = null;
+        for (String getter : new String[]{"getAdapterService", "deprecatedGetAdapterService"}) {
+            try {
+                adapter = adapterClass.getMethod(getter).invoke(null);
+                if (adapter != null) break;
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        if (adapter != null) {
+            Object raw = adapterClass.getMethod("getA2dpService").invoke(adapter);
+            if (raw instanceof Optional<?>) {
+                Optional<?> opt = (Optional<?>) raw;
+                if (opt.isPresent()) return opt.get();
+            } else if (raw != null) {
+                return raw;
+            }
+        }
+        Class<?> a2dpClass = Class.forName("com.android.bluetooth.a2dp.A2dpService", false,
+                classLoader);
+        Object direct = a2dpClass.getMethod("getA2dpService").invoke(null);
+        if (direct != null) return direct;
+        throw new NoSuchMethodException("A2dpService unavailable");
     }
 
     public BluetoothDevice activeDevice() throws ReflectiveOperationException {

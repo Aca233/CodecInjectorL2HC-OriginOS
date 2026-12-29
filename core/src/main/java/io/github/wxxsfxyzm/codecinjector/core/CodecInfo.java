@@ -42,7 +42,37 @@ public final class CodecInfo {
     }
 
     public boolean matches(BluetoothCodecConfig config) {
-        BluetoothCodecType type = config == null ? null : config.getExtendedCodecType();
-        return type != null && type.getCodecId() == codecId;
+        if (config == null) return false;
+        BluetoothCodecType type = config.getExtendedCodecType();
+        if (type != null) {
+            if (matchesRaw(config.getCodecType(), type.getCodecId(), type.getCodecName())) {
+                return true;
+            }
+        }
+        return config.getCodecType() == index && name.equals(safeCodecName(config));
+    }
+
+    private static String safeCodecName(BluetoothCodecConfig config) {
+        try {
+            Object value = BluetoothCodecConfig.class.getMethod("getCodecName").invoke(config);
+            return value instanceof String ? (String) value : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Matches a codec identity across direct 64-bit IDs, 32-bit masked Android 15-17 IDs, and
+     * OriginOS/AOSP software-routing parcels where codecId is rewritten to CODEC_ID_OPUS while
+     * nativeCodecType and codecName are preserved.
+     */
+    public boolean matchesRaw(int actualType, long actualCodecId, String actualName) {
+        if (actualCodecId == codecId) return true;
+        if (name.equals(actualName)) {
+            if ((actualCodecId & 0xFFFFFFFFL) == (codecId & 0xFFFFFFFFL)) return true;
+            if (actualCodecId == OriginOsCompat.CODEC_ID_OPUS && actualType == index) return true;
+            if (actualType == index) return true;
+        }
+        return false;
     }
 }

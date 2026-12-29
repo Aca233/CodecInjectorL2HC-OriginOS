@@ -44,6 +44,7 @@ final class HvsSmartAudioQualityHooks {
     static volatile Method hdRouterGetMethod;
     static final AtomicInteger serviceSetSeq = new AtomicInteger();
     private static volatile WeakReference<Object> dualConnectCardRef;
+    private static volatile Method smartHdInitMethod;
 
     // ---------------- 质量优先（声音质量优先 / 连接质量优先） ----------------
 
@@ -179,37 +180,55 @@ final class HvsSmartAudioQualityHooks {
         }
         // 1) 内联“音质偏好”卡片：即使 ConfigBean 为空被原逻辑整体隐藏，也强制显示并
         //    初始化子 SmartHdView（sound_smart_hd）。
+        //    按唯一参数签名解析 (Bundle)V 与 (ConfigBean)V，兼容 SmartAudio v2.0.8.343
+        //    混淆改名（j5 -> i5, z1 -> y1）。
         String soundPrefClass = "com.huawei.audiodevicekit.qualitymode.SoundPreferenceView";
         try {
-            Method prefJ5 = loader.loadClass(soundPrefClass).getDeclaredMethod("j5", Bundle.class);
-            xposed.hook(prefJ5).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        log("stage=smart_audio_quality event=inline_j5");
-                        Object result = chain.proceed();
-                        Object view = chain.getThisObject();
-                        Bundle args = (Bundle) chain.getArg(0);
-                        scheduleInlineQualityEnsure(view, args, 0);
-                        scheduleInlineQualityEnsure(view, args, 900);
-                        return result;
-                    });
-            log("stage=smart_audio_quality event=inline_hook class=" + soundPrefClass);
+            Class<?> soundPrefCls = loader.loadClass(soundPrefClass);
+            Method prefInit = resolveUniqueInstanceMethod(
+                    soundPrefCls, void.class, Bundle.class, "j5");
+            if (prefInit != null) {
+                xposed.hook(prefInit).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            log("stage=smart_audio_quality event=inline_init method="
+                                    + prefInit.getName());
+                            Object result = chain.proceed();
+                            Object view = chain.getThisObject();
+                            Bundle args = (Bundle) chain.getArg(0);
+                            scheduleInlineQualityEnsure(view, args, 0);
+                            scheduleInlineQualityEnsure(view, args, 900);
+                            return result;
+                        });
+                log("stage=smart_audio_quality event=inline_hook class=" + soundPrefClass
+                        + " method=" + prefInit.getName());
+            } else {
+                log("stage=smart_audio_quality event=inline_hook_failed reason=no_bundle_init");
+            }
             try {
                 Class<?> configBean = loader.loadClass(
                         "com.huawei.audiodevicekit.devicemanager.bean.ConfigBean");
-                Method z1 = loader.loadClass(soundPrefClass).getDeclaredMethod("z1", configBean);
-                xposed.hook(z1).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            Object result = chain.proceed();
-                            Object view = chain.getThisObject();
-                            log("stage=smart_audio_quality event=inline_z1 vis="
-                                    + ((View) view).getVisibility());
-                            scheduleInlineQualityEnsure(view, new Bundle(), 0);
-                            scheduleInlineQualityEnsure(view, new Bundle(), 300);
-                            return result;
-                        });
-                log("stage=smart_audio_quality event=inline_z1_hook");
+                Method onConfig = resolveUniqueInstanceMethod(
+                        soundPrefCls, void.class, configBean, "z1");
+                if (onConfig != null) {
+                    xposed.hook(onConfig).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object result = chain.proceed();
+                                Object view = chain.getThisObject();
+                                log("stage=smart_audio_quality event=inline_config method="
+                                        + onConfig.getName() + " vis="
+                                        + ((View) view).getVisibility());
+                                scheduleInlineQualityEnsure(view, new Bundle(), 0);
+                                scheduleInlineQualityEnsure(view, new Bundle(), 300);
+                                return result;
+                            });
+                    log("stage=smart_audio_quality event=inline_config_hook method="
+                            + onConfig.getName());
+                } else {
+                    log("stage=smart_audio_quality event=inline_config_hook_failed"
+                            + " reason=no_config_method");
+                }
             } catch (Throwable error) {
-                log("stage=smart_audio_quality event=inline_z1_hook_failed error=" + error);
+                log("stage=smart_audio_quality event=inline_config_hook_failed error=" + error);
             }
         } catch (Throwable error) {
             log("stage=smart_audio_quality event=inline_hook_failed error=" + error);
@@ -238,6 +257,7 @@ final class HvsSmartAudioQualityHooks {
                 .usingStrings("onCardCreate isNeedAppSetHighQuality:")
                 .returnType("void")
                 .paramTypes("android.os.Bundle"), loader, "smart_hd_j5");
+        smartHdInitMethod = smartHdJ5;
         String smartHdClass = smartHdJ5 != null
                 ? smartHdJ5.getDeclaringClass().getName()
                 : "com.huawei.audiodevicekit.qualitymode.SmartHdView";
@@ -568,10 +588,14 @@ final class HvsSmartAudioQualityHooks {
             log("stage=smart_audio_quality event=inline_ensure found=1 known="
                     + (known == smart) + " vis=" + smart.getVisibility());
             if (known != smart) {
-                Method j5 = findMethodDeep(smart.getClass(), "j5", Bundle.class);
-                if (j5 != null) {
-                    j5.setAccessible(true);
-                    j5.invoke(smart, buildSmartHdBundle(section, args));
+                Method initMethod = smartHdInitMethod;
+                if (initMethod == null || !initMethod.getDeclaringClass().isInstance(smart)) {
+                    initMethod = resolveUniqueInstanceMethod(
+                            smart.getClass(), void.class, Bundle.class, "j5");
+                }
+                if (initMethod != null) {
+                    initMethod.setAccessible(true);
+                    initMethod.invoke(smart, buildSmartHdBundle(section, args));
                     smartHdViewRef = new WeakReference<>(smart);
                 }
             }
@@ -920,6 +944,42 @@ final class HvsSmartAudioQualityHooks {
             } catch (NoSuchMethodException ignored) {
             }
             for (Class<?> parent : itf.getInterfaces()) queue.add(parent);
+        }
+        return null;
+    }
+
+    /**
+     * Resolves an obfuscated single-parameter instance method by preferred name first, then by
+     * unique non-static/non-synthetic signature on the declared class (walking superclasses if not
+     * declared directly). Handles R8 method renames across SmartAudio releases (e.g. j5->i5, z1->y1).
+     */
+    static Method resolveUniqueInstanceMethod(Class<?> cls, Class<?> returnType,
+            Class<?> paramType, String preferredName) {
+        if (cls == null || returnType == null || paramType == null) return null;
+        if (preferredName != null && !preferredName.isEmpty()) {
+            for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    Method exact = c.getDeclaredMethod(preferredName, paramType);
+                    if (!Modifier.isStatic(exact.getModifiers())
+                            && exact.getReturnType() == returnType) {
+                        return exact;
+                    }
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+        }
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            List<Method> matches = new ArrayList<>();
+            for (Method m : c.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) {
+                    continue;
+                }
+                if (m.getReturnType() != returnType) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 1 && ps[0] == paramType) matches.add(m);
+            }
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) return null;
         }
         return null;
     }

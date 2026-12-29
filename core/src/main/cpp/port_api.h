@@ -50,6 +50,9 @@ unsigned long aidl_bypass_calls();
 bool l2hc_select_allowed();
 void set_l2hc_select_allowed(bool allowed);
 
+// True when runtime symbol detection selected the MediaTek Android 17 stack profile.
+bool is_mtk_stack();
+
 }  // namespace port
 
 // Defined by the app: the codecs the module adds, in order.

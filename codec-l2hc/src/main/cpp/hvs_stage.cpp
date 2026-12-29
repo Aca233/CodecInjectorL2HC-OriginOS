@@ -14,6 +14,8 @@
 #include <cmath>
 #include <mutex>
 
+#include "memfd_dlopen.h"
+
 namespace l2hc {
 namespace hvs {
 namespace {
@@ -259,11 +261,16 @@ void close_locked() {
     reset_stream_locked();
 }
 
-bool load_library_path_locked(const char* path) {
-    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+bool load_library_path_locked(const char* path, bool external) {
+    char memfd_err[256] = {0};
+    void* handle = external
+            ? dlopen_external_via_memfd(path, "libaudio_hvs_1_5.so",
+                                        RTLD_NOW | RTLD_LOCAL, memfd_err, sizeof(memfd_err))
+            : dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
-        const char* err = dlerror();
-        HVS_LOGW("stage=hvs event=dlopen_failed path=%s err=%s", path, err ? err : "?");
+        const char* err = (external && memfd_err[0]) ? memfd_err : dlerror();
+        HVS_LOGW("stage=hvs event=dlopen_failed path=%s external=%d err=%s",
+                 path, external ? 1 : 0, err ? err : "?");
         set_fault_locked(kFaultLibUnavailable);
         return false;
     }
@@ -436,7 +443,7 @@ bool ensure_init_locked() {
             close_locked();
             continue;
         }
-        if (!load_library_path_locked(lib)) {
+        if (!load_library_path_locked(lib, external)) {
             HVS_LOGW("stage=hvs event=group_lib_failed group=%s", group_name);
             close_locked();
             continue;

@@ -23,6 +23,10 @@ final class SettingsCodecBridge {
             "com.android.settings.development.BluetoothAudioCodecPreferenceController";
     private static final String CONTROLLER_BASE =
             "com.android.settings.development.AbstractBluetoothA2dpPreferenceController";
+    private static final String EXTENSIBLE_CODEC_CONTROLLER =
+            "com.android.settings.development.bluetooth.BluetoothCodecListPreferenceController";
+    private static final String CONFIG_STORE =
+            "com.android.settings.development.BluetoothA2dpConfigStore";
     private static final String DEVICE_PREFERENCE =
             "com.android.settings.bluetooth.BluetoothDevicePreference";
 
@@ -50,14 +54,60 @@ final class SettingsCodecBridge {
         codecs = List.copyOf(list);
         try {
             installCodecList(xposed, loader);
+        } catch (ClassNotFoundException ignored) {
+            try {
+                installExtensibleCodecList(xposed, loader);
+            } catch (ReflectiveOperationException error) {
+                Log.e(TAG, "stage=settings_codec event=extensible_list_failed error=" + error);
+            }
         } catch (ReflectiveOperationException error) {
             Log.e(TAG, "stage=settings_codec event=list_failed error=" + error);
         }
         try {
             installDeviceLabel(xposed, loader);
+        } catch (ClassNotFoundException | NoSuchMethodException ignored) {
+            // OriginOS / AOSP Settings reads BluetoothCodecConfig.getCodecName() directly.
+            Log.i(TAG, "stage=settings_codec event=label_not_needed");
         } catch (ReflectiveOperationException error) {
             Log.e(TAG, "stage=settings_codec event=label_failed error=" + error);
         }
+    }
+
+    /**
+     * Android 15-17 / OriginOS 7 Settings uses BluetoothCodecListPreferenceController, which builds
+     * the codec list dynamically from BluetoothCodecStatus and getSupportedCodecTypes(). We only
+     * ensure our vendor codec's preference priority (e.g. L2HC 1200000) is applied when the user
+     * picks it through BluetoothA2dpConfigStore.
+     */
+    private static void installExtensibleCodecList(XposedInterface xposed, ClassLoader loader)
+            throws ReflectiveOperationException {
+        // Verify the Android 15-17 extensible controller exists on this ROM.
+        Class.forName(EXTENSIBLE_CODEC_CONTROLLER, false, loader);
+        Class<?> storeClass = Class.forName(CONFIG_STORE, false, loader);
+        Method createConfig = storeClass.getDeclaredMethod("createCodecConfig");
+        Method getCodecType = storeClass.getDeclaredMethod("getCodecType");
+        Method setPriority = storeClass.getDeclaredMethod("setCodecPriority", int.class);
+        Method getNativeType = android.bluetooth.BluetoothCodecType.class
+                .getDeclaredMethod("getNativeCodecType");
+        getNativeType.setAccessible(true);
+        xposed.hook(createConfig).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object store = chain.getThisObject();
+                    Object codecType = store != null ? getCodecType.invoke(store) : null;
+                    if (codecType instanceof android.bluetooth.BluetoothCodecType) {
+                        android.bluetooth.BluetoothCodecType bt =
+                                (android.bluetooth.BluetoothCodecType) codecType;
+                        int nativeType = ((Number) getNativeType.invoke(bt)).intValue();
+                        for (CodecInfo codec : codecs) {
+                            if (codec.matchesRaw(nativeType, bt.getCodecId(), bt.getCodecName())) {
+                                setPriority.invoke(store, codec.preferencePriority());
+                                break;
+                            }
+                        }
+                    }
+                    return chain.proceed();
+                });
+        Log.w(TAG, "stage=settings_codec event=extensible_list_installed");
     }
 
     private static void installCodecList(XposedInterface xposed, ClassLoader loader)

@@ -47,7 +47,10 @@ public final class PortRuntime {
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
         String process = param.getProcessName();
         bluetooth = BLUETOOTH.equals(process);
-        if (bluetooth || SETTINGS.equals(process)) CodecTypes.installCreateFromType(module, codecs);
+        if (bluetooth || SETTINGS.equals(process)) {
+            CodecTypes.installCreateFromType(module, codecs);
+            CodecTypes.installCodecName(module, codecs);
+        }
         if (bluetooth) CodecTypes.installStatusEncoderFormat(module, codecs);
         if (process == null) return;
         for (CodecFeature feature : features) feature.onProcess(module, process);
@@ -104,7 +107,7 @@ public final class PortRuntime {
                 if (BuildConfig.DEBUG) registerDebugControls(host);
                 try {
                     NativeBridge.watchSystemSpatializer(context, handler);
-                } catch (RuntimeException error) {
+                } catch (Throwable error) {
                     Log.e(TAG, "stage=spatial system_spatializer_watch_failed " + error);
                 }
                 java.util.Set<String> poseSources = new java.util.HashSet<>();
