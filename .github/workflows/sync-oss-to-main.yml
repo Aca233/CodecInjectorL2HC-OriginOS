@@ -68,9 +68,9 @@ jobs:
             printf '\nhvsBuiltinAssets=true\n' >> gradle.properties
           fi
 
-          git add codec-l2hc/src/main/assets/hvs \
-            app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so \
-            gradle.properties
+          git add -f codec-l2hc/src/main/assets/hvs \
+            app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so
+          git add gradle.properties
 
           if ! git diff --cached --quiet; then
             git commit -m "chore: keep builtin HVS assets on main (极昼D)"
