@@ -35,6 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'rc=$?; echo "::error::sync script failed at line $LINENO (rc=$rc)"; exit $rc' ERR
           git fetch origin oss main --force
           git checkout -B main origin/main
           OLD_MAIN="$(git rev-parse HEAD)"
