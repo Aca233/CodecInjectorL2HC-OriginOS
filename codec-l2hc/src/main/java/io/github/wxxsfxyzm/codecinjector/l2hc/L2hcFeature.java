@@ -265,6 +265,9 @@ public final class L2hcFeature implements CodecFeature {
         // (1) 对任何 codec 配置变化立即反应。
         host.addCodecListener((device, status) -> {
             if (status == null) return;
+            // 独立空间音频联动与原地切码验活（极昼D）：先通知状态机再走原有选择逻辑。
+            HvsController.onCodecStatusChanged(host, device, status);
+            HvsLinkGuard.onCodecStatus(host, device, status);
             selector.trySelect(device, "codec_cb");
         });
 

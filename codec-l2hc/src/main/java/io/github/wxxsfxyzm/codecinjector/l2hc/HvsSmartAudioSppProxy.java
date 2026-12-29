@@ -145,10 +145,17 @@ final class HvsSmartAudioSppProxy {
         }
     }
 
+    /** HVS 开启或回退态下独立空间音频已开启时才需要占用/代理 SPP（极昼D）。 */
+    private static boolean shouldRunSpp() {
+        if (HuaweiSmartAudioBridge.hvsEnabled) return true;
+        return HuaweiSmartAudioBridge.hvsFallbackIndependent
+                && HuaweiSmartAudioBridge.spatialMode != 0;
+    }
+
     static void onHvsStateChanged() {
         sppRetryCount = 0;
         sppRetryDelayMs = 1500L;
-        if (HuaweiSmartAudioBridge.hvsEnabled && HuaweiSmartAudioBridge.hvsTargetAddr != null) {
+        if (shouldRunSpp() && HuaweiSmartAudioBridge.hvsTargetAddr != null) {
             if (hvsMacAllowed()) {
                 sendHeartbeat();
                 maybeRetrySpp();
@@ -161,7 +168,7 @@ final class HvsSmartAudioSppProxy {
         sppHeartbeatStarted = true;
         handler.post(new Runnable() {
             @Override public void run() {
-                if (HuaweiSmartAudioBridge.hvsEnabled
+                if (shouldRunSpp()
                         && HuaweiSmartAudioBridge.hvsTargetAddr != null
                         && hvsMacAllowed()) {
                     sendHeartbeat();
@@ -175,7 +182,7 @@ final class HvsSmartAudioSppProxy {
 
     static void maybeRetrySpp() {
         if (sppReady) return;
-        if (!HuaweiSmartAudioBridge.hvsEnabled || HuaweiSmartAudioBridge.hvsTargetAddr == null) return;
+        if (!shouldRunSpp() || HuaweiSmartAudioBridge.hvsTargetAddr == null) return;
         if (!hvsMacAllowed()) return;
         Object manager = sppManager;
         Method connect = sppConnectMethod;

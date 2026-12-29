@@ -48,12 +48,19 @@ public final class L2hcMbbSpatial {
     volatile int hvsMode = 2;
     private volatile long trackingGeneration;
     private volatile String currentMac;
+    // 目标耳机连接地址（即使未启动 HVS 跟踪也保留，供回退独立空间音频复用 SmartAudio SPP 代理；极昼D）。
+    private volatile String connectedMac;
     private volatile String requestedMac;
     private volatile String requestedUuid;
     private volatile Thread trackThread;
     volatile HvsMbbSession activeSession;
     // 开启/调整 HVS 时排队的一次性“关闭耳机独立空间音频”请求（极昼D）。
     private volatile boolean pendingIndependentOff;
+    // 独立空间音频模式下发（极昼D）：AAC 链路切好后由 HvsController 调 requestIndependentMode；
+    // SmartAudio 持有 SPP 时等 proxy ready 后补发。
+    private volatile int pendingIndependentMode = -1;
+    private volatile String pendingIndependentReason;    // debug 探测标签：非空时把 SmartAudio 代理转发的帧也打印到日志（极昼D）。
+    private volatile String debugProbeLabel;
     // HVS 编码流（AudioEffect）状态与 2B58 归零状态（极昼D，对齐官方）。
     volatile Handler mainHandler;
     private volatile ExecutorService streamExecutor;
@@ -256,8 +263,100 @@ public final class L2hcMbbSpatial {
         }
     }
 
+    /** 下发独立空间音频模式：0=关 1=跟随 2=固定（极昼D）。 */
+    public void requestIndependentMode(int mode, String reason) {
+        if (mode < 0 || mode > 2) return;
+        pendingIndependentMode = mode;
+        pendingIndependentReason = reason;
+        log("event=indhvs_set_mode_queued mode=" + mode + " reason=" + reason
+                + " owner=" + (isOwnedBySmartAudio() ? 1 : 0)
+                + " proxy_ready=" + (sppRouter.isProxyReady() ? 1 : 0));
+        if (isOwnedBySmartAudio()) {
+            if (sppRouter.isSppReady()) {
+                submitStreamTask(() -> sendPendingIndependentModeProxy(reason));
+            }
+            return;
+        }
+        HvsMbbSession s = activeSession;
+        if (s != null) {
+            sendPendingIndependentMode(s, reason);
+            return;
+        }
+        // 没有 SmartAudio 代理且没有常驻 MBB 会话（例如仅调试广播/后台）：开一条短 SPP 会话直发（极昼D）。
+        final int shortMode = pendingIndependentMode;
+        final String mac = proxyTargetMac();
+        if (shortMode < 0 || mac == null) return;
+        sendShortIndependentMode(shortMode, mac, reason);
+    }
+
+    private void sendShortIndependentMode(final int mode, final String mac, final String reason) {
+        if (pendingIndependentMode != mode) return;
+        pendingIndependentMode = -1;
+        Thread t = new Thread(() -> {
+            HvsMbbSession s = null;
+            try {
+                s = HvsMbbClient.openSession(context, mac, requestedUuid, () -> true);
+                if (s == null) {
+                    if (pendingIndependentMode < 0) pendingIndependentMode = mode;
+                    log("event=indhvs_set_mode_error mode=" + mode + " reason=" + reason
+                            + " err=connect_failed");
+                    return;
+                }
+                byte[] frame = L2hcMbbProtocol.independentSetMode(mode);
+                s.write(frame);
+                log("event=indhvs_set_mode mode=" + mode + " reason=" + reason
+                        + " path=short_spp frame=" + L2hcMbbProtocol.hex(frame));
+                long deadline = System.currentTimeMillis() + 1200L;
+                while (System.currentTimeMillis() < deadline) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) break;
+                    byte[][] frames = s.readFrames(Math.min(remain, 400L));
+                    for (byte[] f : frames) {
+                        log("event=indhvs_rx mode_tx=" + mode
+                                + " crc=" + (L2hcMbbProtocol.verifyCrc(f) ? 1 : 0)
+                                + " " + L2hcMbbProtocol.describeFrame(f)
+                                + " raw=" + L2hcMbbProtocol.hex(f));
+                    }
+                }
+            } catch (Throwable error) {
+                if (pendingIndependentMode < 0) pendingIndependentMode = mode;
+                log("event=indhvs_set_mode_error mode=" + mode + " reason=" + reason
+                        + " err=" + error);
+            } finally {
+                if (s != null) s.close();
+            }
+        }, "l2hc-indhvs-short");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void sendPendingIndependentModeProxy(String reason) {
+        final int mode = pendingIndependentMode;
+        if (mode < 0 || !sppRouter.isProxyReady()) return;
+        byte[] frame = L2hcMbbProtocol.independentSetMode(mode);
+        boolean ok = sendProxyFrame(frame, "indhvs_mode_" + mode + ":" + reason);
+        if (ok && pendingIndependentMode == mode) pendingIndependentMode = -1;
+        log("event=indhvs_set_mode mode=" + mode + " reason=" + reason
+                + " path=proxy ok=" + ok + " frame=" + L2hcMbbProtocol.hex(frame));
+    }
+
+    private void sendPendingIndependentMode(HvsMbbSession s, String reason) {
+        final int mode = pendingIndependentMode;
+        if (mode < 0 || s == null) return;
+        try {
+            byte[] frame = L2hcMbbProtocol.independentSetMode(mode);
+            s.write(frame);
+            if (pendingIndependentMode == mode) pendingIndependentMode = -1;
+            log("event=indhvs_set_mode mode=" + mode + " reason=" + reason
+                    + " path=direct frame=" + L2hcMbbProtocol.hex(frame));
+        } catch (Throwable error) {
+            log("event=indhvs_set_mode_error mode=" + mode + " reason=" + reason
+                    + " err=" + error);
+        }
+    }
     /** 对齐 AAM16 SpatialAudioApi.c0 / m00.b.d：ACK result==0 或首个 order==1 上报都把 imuMode 置 1（极昼D）。 */
     public void requestIndependentOff(String reason) {
+        pendingIndependentMode = -1;
         pendingIndependentOff = true;
         log("event=indhvs_off_queued reason=" + reason
                 + " owner=" + (isOwnedBySmartAudio() ? 1 : 0));
@@ -295,6 +394,66 @@ public final class L2hcMbbSpatial {
         }
     }
 
+    /** debug：发送一帧 MBB 探测命令并记录回包（优先 SmartAudio 代理，否则短连自建 SPP，极昼D）。 */
+    public void probe(final byte[] frame, final String label, String macHint, String uuidHint) {
+        if (frame == null) return;
+        final String mac = HvsMbbClient.resolveMac(macHint, requestedMac, macResolver);
+        if (mac == null) {
+            log("event=probe_error label=" + label + " err=no_mac");
+            return;
+        }
+        final String uuid = uuidHint != null && !uuidHint.trim().isEmpty()
+                ? uuidHint.trim().toUpperCase() : requestedUuid;
+        log("event=probe_tx label=" + label + " mac=" + mac + " uuid=" + uuid
+                + " frame=" + L2hcMbbProtocol.hex(frame)
+                + " owner=" + (isOwnedBySmartAudio() ? 1 : 0)
+                + " proxy_ready=" + (sppRouter.isProxyReady() ? 1 : 0));
+        if (isOwnedBySmartAudio() && sppRouter.isProxyReady()) {
+            final String probeLabel = label;
+            debugProbeLabel = probeLabel;
+            Handler h = mainHandler;
+            if (h != null) {
+                h.postDelayed(() -> {
+                    if (probeLabel.equals(debugProbeLabel)) debugProbeLabel = null;
+                }, 5000L);
+            }
+            submitStreamTask(() -> {
+                boolean ok = sendProxyFrame(frame, "probe:" + probeLabel);
+                log("event=probe_tx_proxy label=" + probeLabel + " ok=" + ok);
+            });
+            return;
+        }
+        Thread t = new Thread(() -> {
+            HvsMbbSession s = null;
+            try {
+                s = HvsMbbClient.openSession(context, mac, uuid, () -> true);
+                if (s == null) {
+                    log("event=probe_error label=" + label + " err=connect_failed");
+                    return;
+                }
+                s.write(frame);
+                long deadline = System.currentTimeMillis() + 2500L;
+                while (System.currentTimeMillis() < deadline) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) break;
+                    byte[][] frames = s.readFrames(Math.min(remain, 1000L));
+                    for (byte[] f : frames) {
+                        log("event=probe_rx label=" + label
+                                + " crc=" + (L2hcMbbProtocol.verifyCrc(f) ? 1 : 0)
+                                + " " + L2hcMbbProtocol.describeFrame(f)
+                                + " raw=" + L2hcMbbProtocol.hex(f));
+                    }
+                }
+            } catch (Throwable err) {
+                log("event=probe_error label=" + label + " err=" + err);
+            } finally {
+                if (s != null) s.close();
+            }
+        }, "l2hc-mbb-probe");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /**
      * 切换声场/追踪预设时强制重置原点：同一 hvsMode=1 下仅换 room 不会触发 Follow，
      * 需要显式重发 2B58 Follow 并等回执后 recenter；暂停中则清 imuMode，下次播放再 Follow（极昼D）。
@@ -314,14 +473,17 @@ public final class L2hcMbbSpatial {
 
     public void onDeviceConnected(String mac) {
         if (mac == null || mac.trim().isEmpty()) return;
+        final String normalized = mac.trim().toUpperCase();
+        connectedMac = normalized;
         log("event=acl_connected mac=" + mac);
-        syncTracking(mac.trim().toUpperCase());
+        syncTracking(normalized);
     }
 
     public void onDeviceDisconnected(String mac) {
         if (mac == null) return;
         String m = mac.trim().toUpperCase();
         log("event=acl_disconnected mac=" + m);
+        if (m.equals(connectedMac)) connectedMac = null;
         if (m.equals(currentMac)) {
             imu.policy().onDisconnected();
             stopTrackingInternal(false);
@@ -342,6 +504,17 @@ public final class L2hcMbbSpatial {
                 + " a7_tlv=" + (includeOsVersionTlv ? 1 : 0);
     }
 
+    /** 当前目标耳机 MAC：跟踪目标 &gt; 显式请求 &gt; 已连接目标 &gt; 活动设备解析（极昼D）。 */
+    private String proxyTargetMac() {
+        String m = currentMac;
+        if (m == null || m.trim().isEmpty()) m = requestedMac;
+        if (m == null || m.trim().isEmpty()) m = connectedMac;
+        if (m == null || m.trim().isEmpty()) {
+            m = HvsMbbClient.resolveMac(null, null, macResolver);
+        }
+        return m == null || m.trim().isEmpty() ? null : m.trim().toUpperCase();
+    }
+
     /** SmartAudio 进程是否仍在运行并负责 SPP 数据通道（心跳超时前为 true）。 */
     public boolean isOwnedBySmartAudio() {
         return sppRouter.isOwned();
@@ -352,7 +525,7 @@ public final class L2hcMbbSpatial {
      * HVS-Q1：让权后仍由本实例持有唯一状态机，指令经代理广播下发（极昼D）。
      */
     public void onSmartAudioHeartbeat(boolean sppReady, long proxyEpoch, String proxyMac) {
-        String target = currentMac != null ? currentMac : requestedMac;
+        String target = proxyTargetMac();
         if (target == null || proxyMac == null || !target.equalsIgnoreCase(proxyMac)) {
             log("event=smart_audio_owner_drop mac=" + proxyMac + " target=" + target);
             return;
@@ -391,8 +564,16 @@ public final class L2hcMbbSpatial {
     /** SmartAudio 代理回传的完整 MBB 帧（仅在 SmartAudio 持有 SPP 且来源为目标设备时有效）。 */
     public void onProxyFrame(long proxyEpoch, String proxyMac, byte[] frame) {
         if (frame == null || frame.length == 0) return;
-        if (currentMac == null || proxyMac == null || !currentMac.equalsIgnoreCase(proxyMac)) {
-            log("event=proxy_rx_drop_src mac=" + proxyMac + " target=" + currentMac);
+        String probe = debugProbeLabel;
+        if (probe != null) {
+            log("event=probe_rx_proxy label=" + probe + " mac=" + proxyMac
+                    + " crc=" + (L2hcMbbProtocol.verifyCrc(frame) ? 1 : 0)
+                    + " " + L2hcMbbProtocol.describeFrame(frame)
+                    + " raw=" + L2hcMbbProtocol.hex(frame));
+        }
+        String target = proxyTargetMac();
+        if (target == null || proxyMac == null || !target.equalsIgnoreCase(proxyMac)) {
+            log("event=proxy_rx_drop_src mac=" + proxyMac + " target=" + target);
             return;
         }
         if (!sppRouter.acceptRx(proxyEpoch)) {
@@ -560,6 +741,7 @@ public final class L2hcMbbSpatial {
         final long epoch = sppRouter.epoch();
         final long handshake = sppRouter.bumpHandshake();
         sendPendingIndependentOffProxy(reason);
+        sendPendingIndependentModeProxy(reason);
         int state = currentSpatialState();
         int[] ver = HvsMbbClient.resolvedOsVersion();
         if (state == 1) {
@@ -662,6 +844,7 @@ public final class L2hcMbbSpatial {
                 // 新 SPP 会话下耳机侧 IMU 状态未知，按官方 effect start 重新走一次 2B58 判断。
                 imu.policy().resetFollow();
                 sendPendingIndependentOff(session, "session_ready");
+                sendPendingIndependentMode(session, "session_ready");
                 int[] ver = HvsMbbClient.resolvedOsVersion();
                 byte[] a7 = L2hcMbbProtocol.spatialStatusSync(currentSpatialState(),
                         includeOsVersionTlv, ver[0], ver[1]);
@@ -756,10 +939,12 @@ public final class L2hcMbbSpatial {
     /** 直连与 SmartAudio 代理共用的 MBB 帧处理；只更新蓝牙进程唯一状态机并写 native（极昼D）。 */
     private void handleMbbFrame(byte[] frame, HvsMbbSession s, String sourceMac) {
         if (frame == null || frame.length < 8) return;
-        if (s == null && (sourceMac == null || currentMac == null
-                || !currentMac.equalsIgnoreCase(sourceMac))) {
-            log("event=rx_drop_source mac=" + sourceMac + " target=" + currentMac);
-            return;
+        if (s == null) {
+            String target = proxyTargetMac();
+            if (sourceMac == null || target == null || !target.equalsIgnoreCase(sourceMac)) {
+                log("event=rx_drop_source mac=" + sourceMac + " target=" + target);
+                return;
+            }
         }
         boolean crcOk = L2hcMbbProtocol.verifyCrc(frame);
         int svc = L2hcMbbProtocol.service(frame);

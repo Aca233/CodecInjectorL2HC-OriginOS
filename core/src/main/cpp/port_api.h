@@ -36,6 +36,20 @@ using UnhookFn = int (*)(void*);
 int add_hook(void* target, void* replacement, void** backup);
 int remove_hook(void* target);
 
+// A2DP 发包存活探测（任意 codec，极昼D）：AVDT_WriteReqOpt 成功累计次数与距最近一次
+// 成功发包的毫秒数（从未成功过返回 0x7fffffff）。
+unsigned long write_ok_count();
+int ms_since_last_write();
+
+// MIUI reconfig gate is_aidl_enabled() 拦截状态（极昼D）：
+// 1=符号安装 2=BL 解码安装 -1=禁用 -2=不可用 -3=hook 失败；0=未尝试。
+int aidl_bypass_status();
+unsigned long aidl_bypass_calls();
+
+// 请求 AAC 时临时禁止 L2HC 参与 codec 选择（槽位优先级 1200000 会压过 AAC；极昼D）。
+bool l2hc_select_allowed();
+void set_l2hc_select_allowed(bool allowed);
+
 }  // namespace port
 
 // Defined by the app: the codecs the module adds, in order.

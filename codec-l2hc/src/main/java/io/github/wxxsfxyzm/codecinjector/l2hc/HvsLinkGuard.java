@@ -4,6 +4,7 @@ package io.github.wxxsfxyzm.codecinjector.l2hc;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothDevice;
+import android.media.AudioManager;
 import android.os.Message;
 import android.os.SystemClock;
 import java.lang.reflect.Field;
@@ -24,7 +25,55 @@ final class HvsLinkGuard {
     private static final Map<String, String> switchKind = new ConcurrentHashMap<>();
     private static final Map<String, BluetoothCodecConfig> pendingConfig = new ConcurrentHashMap<>();
     private static final Map<String, String> pendingKind = new ConcurrentHashMap<>();
+    // 连接内原地 reconfig（路线移植自 PR magickual-5，AVDT 写存活验活与联动为极昼D）。
+    private static final long INPLACE_CODEC_TIMEOUT_MS = 6000L;
+    // 验活延迟必须明显大于停滞阈值，否则切码后写路径恰好冻结时
+    // sinceWrite 还停在阈值以内，会把失败误判为成功（极昼D）。
+    private static final long INPLACE_AAC_VERIFY_DELAY_MS = 2600L;
+    private static final long INPLACE_AAC_STALL_MS = 2000L;
+    private static final long INPLACE_L2HC_VERIFY_DELAY_MS = 2800L;
+    private static final long INPLACE_L2HC_STALL_MS = 2200L;
+    private static final long INPLACE_LOWER_FOLLOW_MS = 350L;
+    private static final Map<String, BluetoothCodecConfig> inPlaceConfig = new ConcurrentHashMap<>();
+    private static final Map<String, String> inPlaceKind = new ConcurrentHashMap<>();
+    private static final Map<String, String> inPlaceReason = new ConcurrentHashMap<>();
+    private static final Map<String, Runnable> inPlaceTimeout = new ConcurrentHashMap<>();
+    private static final Map<String, Runnable> inPlaceFollow = new ConcurrentHashMap<>();
+    private static final Map<String, Runnable> inPlaceVerify = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> inPlaceSeen = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> inPlacePreWriteAge = new ConcurrentHashMap<>();
+    private static volatile int loggedAidlBypassState = -99;
     private static volatile Field hidInputDevicesField;
+
+    private static boolean isAac(BluetoothCodecConfig cfg) {
+        return cfg != null
+                && cfg.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC
+                && !L2hcFeature.CODEC.matches(cfg);
+    }
+
+    /** 控制 L2HC 是否参与 codec 选择（false=独立空间音频切 AAC 期间跳过 L2HC；极昼D）。 */
+    static void setL2hcSelectable(boolean allowed) {
+        try {
+            L2hcNative.nativeSetL2hcSelectable(allowed);
+            L2hcFeature.log("stage=l2hc_auto_select l2hc_selectable=" + (allowed ? 1 : 0));
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select l2hc_selectable_error=" + error);
+        }
+    }
+
+    private static boolean inPlaceAllowed() {
+        try {
+            int state = L2hcNative.nativeAidlBypassState();
+            if (state != loggedAidlBypassState) {
+                loggedAidlBypassState = state;
+                L2hcFeature.log("stage=l2hc_auto_select pref_inplace_gate_state=" + state);
+            }
+            return state > 0;
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select pref_inplace_gate_error=" + error);
+            return false;
+        }
+    }
 
     private HvsLinkGuard() {
     }
@@ -123,6 +172,35 @@ final class HvsLinkGuard {
                                                    String reason) {
         if (host == null || device == null || cfg == null) return false;
         final String addr = device.getAddress();
+        BluetoothCodecConfig current = null;
+        try {
+            BluetoothCodecStatus live = host.codecStatus(device);
+            if (live != null) current = live.getCodecConfig();
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select pref_switch_status_error=" + error);
+        }
+        if (current != null) {
+            boolean same = L2hcFeature.CODEC.matches(cfg)
+                    ? L2hcFeature.CODEC.matches(current)
+                    : (isAac(cfg) && isAac(current));
+            if (same) {
+                L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " reason=" + reason
+                        + " pref_switch_already kind=" + kind + " codec=" + cfg.getCodecType());
+                return false;
+            }
+        }
+        // 切 AAC 时把偏好优先级抬到 L2HC 槽位（1200000）之上，否则 native 选择仍会选回 L2HC。
+        BluetoothCodecConfig effectiveCfg = cfg;
+        if (isAac(cfg)) {
+            try {
+                int priority = Math.max(cfg.getCodecPriority(),
+                        L2hcFeature.CODEC.preferencePriority() + 1000);
+                effectiveCfg = BluetoothHost.codecConfigWithPriority(cfg,
+                        cfg.getSampleRate(), priority);
+            } catch (Throwable error) {
+                L2hcFeature.log("stage=l2hc_auto_select pref_switch_raise_error=" + error);
+            }
+        }
         long nowUp = SystemClock.uptimeMillis();
         if (pendingConfig.containsKey(addr)) {
             Long pendingSince = switchAt.get(addr);
@@ -155,9 +233,316 @@ final class HvsLinkGuard {
         switchAt.put(addr, nowUp);
         switchKind.put(addr, kind);
         L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " reason=" + reason
-                + " pref_switch_request kind=" + kind + " codec=" + cfg.getCodecType()
-                + " send_prio=" + cfg.getCodecPriority());
-        return legacyDisconnectSwitch(host, device, cfg, kind, reason, true);
+                + " pref_switch_request kind=" + kind + " codec=" + effectiveCfg.getCodecType()
+                + " send_prio=" + effectiveCfg.getCodecPriority()
+                + " inplace_gate=" + (inPlaceAllowed() ? 1 : 0));
+        if (inPlaceAllowed() && tryInPlaceCodecSwitch(host, device, effectiveCfg, kind, reason)) {
+            return true;
+        }
+        // 回退断开重连前：若目标是 L2HC 而当前 AAC 偏好被抬高过，先压低 AAC，
+        // 否则回连时 native 仍会选回 AAC。
+        if (L2hcFeature.CODEC.matches(effectiveCfg) && current != null && isAac(current)
+                && current.getCodecPriority() > L2hcFeature.CODEC.preferencePriority()) {
+            try {
+                host.setCodecConfigPreference(device, BluetoothHost.codecConfigWithPriority(
+                        current, current.getSampleRate(), 1001));
+                L2hcFeature.log("stage=l2hc_auto_select addr=" + addr
+                        + " pref_switch_lower_aac codec=" + current.getCodecType());
+            } catch (Throwable error) {
+                L2hcFeature.log("stage=l2hc_auto_select pref_switch_lower_aac_error=" + error);
+            }
+        }
+        return legacyDisconnectSwitch(host, device, effectiveCfg, kind, reason, true);
+    }
+
+    /** 连接内 AVDTP reconfig 快路径（原 PR 方案）；超时/写路径冻结由断开重连接管（极昼D）。 */
+    private static boolean tryInPlaceCodecSwitch(BluetoothHost host, BluetoothDevice device,
+                                                 BluetoothCodecConfig cfg, String kind,
+                                                 String reason) {
+        final String addr = device.getAddress();
+        BluetoothCodecConfig current = null;
+        try {
+            BluetoothCodecStatus live = host.codecStatus(device);
+            current = live != null ? live.getCodecConfig() : null;
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select pref_inplace_status_error=" + error);
+        }
+        if (current == null) return false;
+        final boolean targetL2hc = L2hcFeature.CODEC.matches(cfg);
+        final boolean targetAac = isAac(cfg);
+        if ((targetL2hc && L2hcFeature.CODEC.matches(current))
+                || (targetAac && isAac(current))) {
+            return false;
+        }
+        final boolean supersede = inPlaceConfig.containsKey(addr);
+        cancelInPlace(host, addr);
+        int preWriteAge = -1;
+        try {
+            preWriteAge = L2hcNative.nativeMsSinceLastWrite();
+        } catch (Throwable ignored) {
+        }
+        final int preAge = preWriteAge;
+        final BluetoothCodecConfig targetCfg = cfg;
+        BluetoothCodecConfig sendCfg = cfg;
+        boolean lowerAacPriority = false;
+        try {
+            if (targetL2hc && isAac(current)
+                    && current.getCodecPriority() > L2hcFeature.CODEC.preferencePriority()) {
+                // 上一次切 AAC 把 AAC 偏好抬到高于 L2HC；先压低 AAC 让栈重新选中 L2HC（极昼D）。
+                sendCfg = BluetoothHost.codecConfigWithPriority(current,
+                        current.getSampleRate(), 1001);
+                lowerAacPriority = true;
+            }
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select pref_inplace_lower_cfg_error=" + error);
+        }
+        final BluetoothCodecConfig send = sendCfg;
+        inPlacePreWriteAge.put(addr, preAge);
+        inPlaceConfig.put(addr, targetCfg);
+        inPlaceKind.put(addr, kind);
+        inPlaceReason.put(addr, reason);
+        final Runnable timeout = () -> onInPlaceTimeout(host, device, addr, targetCfg, kind, reason);
+        inPlaceTimeout.put(addr, timeout);
+        host.handler.postDelayed(timeout, INPLACE_CODEC_TIMEOUT_MS);
+        if (lowerAacPriority) {
+            final Runnable follow = () -> {
+                if (!inPlaceConfig.containsKey(addr)) return;
+                try {
+                    host.setCodecConfigPreference(device, targetCfg);
+                    L2hcFeature.log("stage=l2hc_auto_select addr=" + addr
+                            + " pref_inplace_send_l2hc codec=" + targetCfg.getCodecType()
+                            + " prio=" + targetCfg.getCodecPriority());
+                } catch (Throwable error) {
+                    L2hcFeature.log("stage=l2hc_auto_select pref_inplace_send_l2hc_error=" + error);
+                }
+            };
+            inPlaceFollow.put(addr, follow);
+            host.handler.postDelayed(follow, INPLACE_LOWER_FOLLOW_MS);
+        }
+        try {
+            host.setCodecConfigPreference(device, send);
+        } catch (Throwable error) {
+            cancelInPlace(host, addr);
+            L2hcFeature.log("stage=l2hc_auto_select pref_inplace_error=" + error);
+            return false;
+        }
+        L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " reason=" + reason
+                + " pref_inplace_request kind=" + kind + " from=" + current.getCodecType()
+                + " to=" + targetCfg.getCodecType() + " send=" + send.getCodecType()
+                + " prio=" + send.getCodecPriority() + " pre_write_age=" + preAge
+                + " supersede=" + (supersede ? 1 : 0)
+                + " lower_aac=" + (lowerAacPriority ? 1 : 0));
+        return true;
+    }
+
+    private static void onInPlaceTimeout(BluetoothHost host, BluetoothDevice device, String addr,
+                                         BluetoothCodecConfig cfg, String kind, String reason) {
+        if (!inPlaceConfig.containsKey(addr)) return;
+        cancelInPlace(host, addr);
+        L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " pref_inplace_timeout kind="
+                + kind + " target=" + cfg.getCodecType() + " reason=" + reason);
+        legacyDisconnectSwitch(host, device, cfg, kind, "inplace_timeout:" + reason, true);
+    }
+
+    /** codec 回调进入：原地切换看到目标 codec 后按目标做写路径/帧路验活（极昼D）。 */
+    static void onCodecStatus(BluetoothHost host, BluetoothDevice device,
+                              BluetoothCodecStatus status) {
+        if (device == null || status == null) return;
+        final String addr = device.getAddress();
+        final BluetoothCodecConfig target = inPlaceConfig.get(addr);
+        if (target == null) return;
+        final BluetoothCodecConfig current = status.getCodecConfig();
+        if (current == null) return;
+        final boolean matched = L2hcFeature.CODEC.matches(target)
+                ? L2hcFeature.CODEC.matches(current)
+                : (isAac(target) && isAac(current));
+        if (!matched) {
+            L2hcFeature.log("stage=l2hc_auto_select addr=" + addr
+                    + " pref_inplace_intermediate cur=" + current.getCodecType()
+                    + " target=" + target.getCodecType());
+            return;
+        }
+        if (inPlaceSeen.putIfAbsent(addr, 1) != null) return;
+        cancelPendingTimers(host, addr);
+        final String kind = inPlaceKind.get(addr);
+        final String reason = inPlaceReason.get(addr);
+        L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " pref_inplace_codec_seen kind="
+                + kind + " codec=" + current.getCodecType());
+        final Runnable verify;
+        if (isAac(target)) {
+            verify = () -> verifyInPlaceAac(host, device, addr, target, kind, reason);
+            host.handler.postDelayed(verify, INPLACE_AAC_VERIFY_DELAY_MS);
+        } else {
+            verify = () -> verifyInPlaceL2hc(host, device, addr, target, kind, reason);
+            host.handler.postDelayed(verify, INPLACE_L2HC_VERIFY_DELAY_MS);
+        }
+        inPlaceVerify.put(addr, verify);
+    }
+
+    private static void verifyInPlaceAac(BluetoothHost host, BluetoothDevice device, String addr,
+                                         BluetoothCodecConfig cfg, String kind, String reason) {
+        if (!inPlaceConfig.containsKey(addr)) return;
+        boolean musicActive = false;
+        int sinceWrite = -1;
+        long writeCount = -1;
+        try {
+            AudioManager am = (AudioManager) host.context.getSystemService("audio");
+            if (am != null) musicActive = am.isMusicActive();
+            sinceWrite = L2hcNative.nativeMsSinceLastWrite();
+            writeCount = L2hcNative.nativeWriteReqCount();
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select pref_inplace_verify_error=" + error);
+        }
+        Integer preAgeBox = inPlacePreWriteAge.get(addr);
+        int preAge = preAgeBox != null ? preAgeBox : 0x7fffffff;
+        boolean streamWasActive = preAge <= 1000;
+        if (musicActive && streamWasActive && sinceWrite > INPLACE_AAC_STALL_MS) {
+            L2hcFeature.log("stage=l2hc_auto_select addr=" + addr
+                    + " pref_inplace_stalled target=aac music_active=1 pre_write_age=" + preAge
+                    + " ms_since_write=" + sinceWrite + " write_count=" + writeCount
+                    + " kind=" + kind);
+            cancelInPlace(host, addr);
+            legacyDisconnectSwitch(host, device, cfg, kind, "inplace_aac_stalled:" + reason, true);
+            return;
+        }
+        finishInPlace(host, addr, cfg, kind, "aac music_active=" + (musicActive ? 1 : 0)
+                + " pre_write_age=" + preAge + " ms_since_write=" + sinceWrite
+                + " write_count=" + writeCount);
+    }
+
+    private static void verifyInPlaceL2hc(BluetoothHost host, BluetoothDevice device, String addr,
+                                          BluetoothCodecConfig cfg, String kind, String reason) {
+        if (!inPlaceConfig.containsKey(addr)) return;
+        boolean musicActive = false;
+        int sinceFrame = -1;
+        try {
+            AudioManager am = (AudioManager) host.context.getSystemService("audio");
+            if (am != null) musicActive = am.isMusicActive();
+            sinceFrame = L2hcNative.nativeMsSinceLastFrame();
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select pref_inplace_verify_error=" + error);
+        }
+        Integer preAgeBox = inPlacePreWriteAge.get(addr);
+        int preAge = preAgeBox != null ? preAgeBox : 0x7fffffff;
+        boolean streamWasActive = preAge <= 1000;
+        if (musicActive && streamWasActive && sinceFrame > INPLACE_L2HC_STALL_MS) {
+            L2hcFeature.log("stage=l2hc_auto_select addr=" + addr
+                    + " pref_inplace_stalled target=l2hc music_active=1 pre_write_age=" + preAge
+                    + " ms_since_frame=" + sinceFrame + " kind=" + kind);
+            cancelInPlace(host, addr);
+            legacyDisconnectSwitch(host, device, cfg, kind, "inplace_l2hc_stalled:" + reason, true);
+            return;
+        }
+        finishInPlace(host, addr, cfg, kind, "l2hc music_active=" + (musicActive ? 1 : 0)
+                + " pre_write_age=" + preAge + " ms_since_frame=" + sinceFrame);
+    }
+
+    private static void finishInPlace(BluetoothHost host, String addr, BluetoothCodecConfig cfg,
+                                      String kind, String detail) {
+        cancelInPlace(host, addr);
+        L2hcFeature.log("stage=l2hc_auto_select addr=" + addr + " pref_inplace_ok kind=" + kind
+                + " codec=" + cfg.getCodecType() + " detail=" + detail);
+    }
+
+    private static void cancelPendingTimers(BluetoothHost host, String addr) {
+        if (host != null) {
+            Runnable timeout = inPlaceTimeout.remove(addr);
+            if (timeout != null) host.handler.removeCallbacks(timeout);
+            Runnable follow = inPlaceFollow.remove(addr);
+            if (follow != null) host.handler.removeCallbacks(follow);
+        } else {
+            inPlaceTimeout.remove(addr);
+            inPlaceFollow.remove(addr);
+        }
+    }
+
+    private static void cancelInPlace(BluetoothHost host, String addr) {
+        cancelPendingTimers(host, addr);
+        if (host != null) {
+            Runnable verify = inPlaceVerify.remove(addr);
+            if (verify != null) host.handler.removeCallbacks(verify);
+        } else {
+            inPlaceVerify.remove(addr);
+        }
+        inPlaceConfig.remove(addr);
+        inPlaceKind.remove(addr);
+        inPlaceReason.remove(addr);
+        inPlaceSeen.remove(addr);
+        inPlacePreWriteAge.remove(addr);
+    }
+
+    /** 独立空间音频联动：请求切 AAC（先用原地快路径，失败自动回退断开重连，极昼D）。 */
+    static boolean requestCodecToAac(BluetoothHost host, String reason) {
+        if (host == null) return false;
+        try {
+            BluetoothDevice device = HvsTargets.activeDevice(host);
+            if (device == null) return false;
+            if (!HvsController.isTargetDevice(device)
+                    && !HvsTargets.isHuaweiHvsCandidate(device)) return false;
+            BluetoothCodecStatus live = host.codecStatus(device);
+            if (live == null) return false;
+            BluetoothCodecConfig current = live.getCodecConfig();
+            // 独立空间音频需要 AAC：先让 L2HC 退出选择，避免 1200000 槽位优先级压过 AAC（极昼D）。
+            setL2hcSelectable(false);
+            if (isAac(current)) return false;
+            BluetoothCodecConfig aac = null;
+            for (BluetoothCodecConfig candidate : live.getCodecsSelectableCapabilities()) {
+                if (candidate.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC
+                        && !L2hcFeature.CODEC.matches(candidate)) {
+                    aac = candidate;
+                    break;
+                }
+            }
+            if (aac == null) {
+                setL2hcSelectable(true);
+                L2hcFeature.log("stage=l2hc_auto_select addr=" + device.getAddress()
+                        + " reason=" + reason + " indhvs_aac_not_selectable=1");
+                return false;
+            }
+            int sampleRate = aac.getSampleRate() != 0 ? aac.getSampleRate()
+                    : BluetoothCodecConfig.SAMPLE_RATE_44100;
+            BluetoothCodecConfig cfg = BluetoothHost.codecConfigWithPriority(aac, sampleRate,
+                    Math.max(aac.getCodecPriority(), L2hcFeature.CODEC.preferencePriority() + 1000));
+            return requestPreferenceSwitch(host, device, cfg, "indhvs_aac", reason);
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select indhvs_aac_error=" + error);
+            return false;
+        }
+    }
+
+    /** 独立空间音频关闭联动：请求切回 L2HC（极昼D）。 */
+    static boolean requestCodecToL2hc(BluetoothHost host, String reason) {
+        if (host == null) return false;
+        setL2hcSelectable(true);
+        try {
+            BluetoothDevice device = HvsTargets.activeDevice(host);
+            if (device == null) return false;
+            if (!HvsController.isTargetDevice(device)
+                    && !HvsTargets.isHuaweiHvsCandidate(device)) return false;
+            BluetoothCodecStatus live = host.codecStatus(device);
+            if (live == null) return false;
+            BluetoothCodecConfig current = live.getCodecConfig();
+            if (L2hcFeature.CODEC.matches(current)) return false;
+            BluetoothCodecConfig l2hc = null;
+            for (BluetoothCodecConfig candidate : live.getCodecsSelectableCapabilities()) {
+                if (L2hcFeature.CODEC.matches(candidate)) {
+                    l2hc = candidate;
+                    break;
+                }
+            }
+            if (l2hc == null) {
+                L2hcFeature.log("stage=l2hc_auto_select addr=" + device.getAddress()
+                        + " reason=" + reason + " indhvs_l2hc_not_selectable=1");
+                return false;
+            }
+            int rateHz = HvsRateGuard.effectiveRateHz(device);
+            BluetoothCodecConfig cfg = BluetoothHost.codecConfig(l2hc,
+                    L2hcFeature.sampleRateBit(rateHz));
+            return requestPreferenceSwitch(host, device, cfg, "indhvs_l2hc", reason);
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select indhvs_l2hc_error=" + error);
+            return false;
+        }
     }
 
     /** 干净重连路径：写入偏好并断开 A2DP 后回连（极昼D）。 */
@@ -208,6 +593,7 @@ final class HvsLinkGuard {
     static boolean tryRepairToL2hc(BluetoothHost host, BluetoothDevice device,
                                    BluetoothCodecStatus live, int savedRateHz, String reason) {
         if (!HvsController.isEnabled() || !HvsController.isTargetDevice(device)) return false;
+        setL2hcSelectable(true);
         if (HvsController.targetAddr() == null) {
             HvsController.rememberTarget(device, "auto_repair");
         }
@@ -242,7 +628,9 @@ final class HvsLinkGuard {
     static boolean syncPreferredCodec(BluetoothHost host, String reason) {
         if (host == null) return false;
         try {
+            if (HvsController.isIndependentSpatialActive()) return false;
             if (!L2hcFeature.effectiveSmartQualityPreferred()) return false;
+            setL2hcSelectable(true);
             BluetoothDevice device = HvsTargets.activeDevice(host);
             if (device == null) return false;
             // 已登记目标时严格只处理目标本身；只有尚未登记目标时才允许 FreeClip 候选
@@ -284,6 +672,8 @@ final class HvsLinkGuard {
     static void onDeviceDisconnected(BluetoothHost host, BluetoothDevice device) {
         if (device == null) return;
         final String addr = device.getAddress();
+        // 外部断连时取消尚未完成的原地切码计时/验活，避免超时后对已断开设备再触发回退（极昼D）。
+        cancelInPlace(host, addr);
         final BluetoothCodecConfig cfg = pendingConfig.remove(addr);
         final String kind = pendingKind.remove(addr);
         if (cfg == null) return;

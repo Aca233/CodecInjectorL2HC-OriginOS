@@ -81,6 +81,12 @@ bool set_peer_capability(void* object, const uint8_t* peer) {
 
 uint8_t select_codec(void* object, const uint8_t* peer, bool is_capability,
                      uint8_t* selected) {
+    // 独立空间音频请求 AAC 时 Java 把 L2HC 临时置为不参与选择（槽位优先级 1200000
+    // 高于框架偏好的 AAC），仅跳过配置选择，本地 SEP 能力仍正常构建（移植自 PR magickual-5，极昼D）。
+    if (!port::l2hc_select_allowed()) {
+        port::info("l2hc_select_skipped", 0, 0);
+        return kBadCodec;
+    }
     uint8_t config[kInfoSize];
 
     // 采样率选择仿照原作者的 SSC UHQ hook
