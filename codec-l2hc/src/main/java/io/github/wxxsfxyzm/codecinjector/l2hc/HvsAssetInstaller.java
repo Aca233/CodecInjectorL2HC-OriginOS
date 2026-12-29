@@ -28,6 +28,10 @@ final class HvsAssetInstaller {
     private static final String TMP_DIR = "/data/misc/bluetooth/hvs_builtin.tmp";
     private static final String MANIFEST = ".manifest";
     private static final String LIB_ENTRY = "lib/arm64-v8a/libaudio_hvs_1_5.so";
+    // 外置组路径（与 hvs_stage.cpp 的 kExternal* 对齐，极昼D）。
+    static final String EXTERNAL_DIR = "/data/misc/bluetooth/hvs";
+    static final String EXTERNAL_LIB = "/data/misc/bluetooth/libaudio_hvs_1_5.so";
+    private static final long ROOM_BLOB_SIZE = 0x3a58L;
 
     private static final String[] ASSET_NAMES = buildAssetNames();
     private static volatile boolean installed;
@@ -44,6 +48,27 @@ final class HvsAssetInstaller {
             names[3 + i] = String.format("room_%02d.bin", i);
         }
         return names;
+    }
+
+    /**
+     * 检测外置 HVS 组是否完整可用（外置库 + 28 个资产文件，room 大小须为 0x3a58，极昼D）。
+     * 用于“外置资产为空且未启用内置资产时回退普通空间音频”的联动判断。
+     */
+    static boolean hasExternalAssets() {
+        try {
+            File lib = new File(EXTERNAL_LIB);
+            if (!lib.isFile() || lib.length() <= 0) return false;
+            File dir = new File(EXTERNAL_DIR);
+            if (!dir.isDirectory()) return false;
+            for (String name : ASSET_NAMES) {
+                File f = new File(dir, name);
+                if (!f.isFile() || f.length() <= 0) return false;
+                if (name.startsWith("room_") && f.length() != ROOM_BLOB_SIZE) return false;
+            }
+            return true;
+        } catch (Throwable error) {
+            return false;
+        }
     }
 
     static boolean isReady() {

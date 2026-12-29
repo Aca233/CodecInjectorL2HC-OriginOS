@@ -38,6 +38,9 @@ final class HvsController {
     // 资产释放完成到主线程真正把持久化状态写入 native 之间存在短暂窗口；
     // 期间不要因为 native 尚未开启就反向把持久化的 HVS 状态清掉。
     private static volatile boolean hvsRestoreApplied;
+    // 联动回退标记（极昼D）：外置 HVS 资产不可用且内置开关关闭（或内置资产未就绪）时为 true，
+    // 广播给 SmartAudio 侧放行“普通空间音频（耳机侧独立空间音频）”卡片形态。
+    static volatile boolean hvsFallbackIndependent;
 
     private HvsController() {
     }
@@ -75,6 +78,12 @@ final class HvsController {
         hvsRestoreApplied = false;
         HvsAssetInstaller.installAsync(host.context, ok -> {
             Runnable apply = () -> {
+                boolean external = HvsAssetInstaller.hasExternalAssets();
+                boolean builtinReady = BuildConfig.HVS_BUILTIN_ASSETS && ok;
+                hvsFallbackIndependent = !external && !builtinReady;
+                L2hcFeature.log("stage=hvs_asset event=availability external=" + external
+                        + " builtin_ready=" + builtinReady
+                        + " fallback_independent=" + hvsFallbackIndependent);
                 if (ok) {
                     applyRestoredHvsState(host);
                 } else {
@@ -543,6 +552,16 @@ final class HvsController {
             return;
         }
         boolean enable = requestedMode != 0;
+        if (enable && hvsFallbackIndependent) {
+            // 外置资产为空且内置资产关闭/不可用：HVS 不启用，交由 SmartAudio 普通空间音频卡片（极昼D）。
+            L2hcFeature.log("stage=smart_audio_spatial event=fallback_independent_block_hvs");
+            hvsEnabled = false;
+            L2hcNative.nativeSetHvsEnabled(false);
+            L2hcMbbSpatial.get().updateHvsState(false, hvsMode);
+            persistHvsEnabledMode();
+            sendSmartAudioState(ctx);
+            return;
+        }
         if (enable && !HvsAssetInstaller.isReady()) {
             L2hcFeature.log("stage=smart_audio_spatial event=enable_blocked_asset_not_ready");
             if (!hvsRestoreApplied && hvsEnabled) {
@@ -712,7 +731,8 @@ final class HvsController {
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_TARGET_CONNECTED,
                             hvsTargetConnected)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_FAULT, hvsFault)
-                    .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_AUTO_HVS, qualityAutoHvs);
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_QUALITY_AUTO_HVS, qualityAutoHvs)
+                    .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_FALLBACK, hvsFallbackIndependent);
             ctx.sendBroadcast(state, null, options.toBundle());
         } catch (Throwable error) {
             L2hcFeature.log("stage=smart_audio event=state_send_error error=" + error);
@@ -781,6 +801,7 @@ final class HvsController {
                 + " user_room=" + hvsUserRoom + " room_index=" + hvsRoom
                 + " wear=" + hvsWearMode + " wear_name="
                 + HvsRoomMapper.wearingName(hvsWearMode)
-                + " fault=" + hvsFault;
+                + " fault=" + hvsFault
+                + " fallback_independent=" + hvsFallbackIndependent;
     }
 }
