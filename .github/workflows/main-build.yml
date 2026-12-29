@@ -1,0 +1,22 @@
+name: Main Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-main:
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.sha }}
+      with_hvs_assets: true
+      guard_oss: false
+      artifact_name: codecinjector-main-debug

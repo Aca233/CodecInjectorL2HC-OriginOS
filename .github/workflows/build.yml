@@ -1,0 +1,116 @@
+name: Build Android
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build (defaults to the caller ref)
+        required: false
+        type: string
+        default: ''
+      with_hvs_assets:
+        description: Build with bundled closed-source Huawei HVS assets
+        required: true
+        type: boolean
+      guard_oss:
+        description: Fail if closed HVS assets are tracked on this branch
+        required: false
+        type: boolean
+        default: false
+      artifact_name:
+        description: Artifact name for the built debug APK
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Guard OSS branch (no closed HVS assets)
+        if: ${{ inputs.guard_oss }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden="$(git ls-files | grep -E '^(codec-l2hc/src/main/assets/hvs/|app/src/main/jniLibs/arm64-v8a/libaudio_hvs(_[0-9.]+)?\.so$)' || true)"
+          if [ -n "$forbidden" ]; then
+            echo "::error::OSS 分支禁止跟踪闭源 HVS 资产或库："
+            echo "$forbidden"
+            exit 1
+          fi
+          if [ -d codec-l2hc/src/main/assets/hvs ] && [ -n "$(ls -A codec-l2hc/src/main/assets/hvs)" ]; then
+            echo "::error::工作区存在 codec-l2hc/src/main/assets/hvs 闭源资产"
+            exit 1
+          fi
+          if ! grep -Eq '^hvsBuiltinAssets=false$' gradle.properties; then
+            echo "::error::OSS 分支 gradle.properties 必须设置 hvsBuiltinAssets=false"
+            exit 1
+          fi
+          echo "OSS guard passed: no closed HVS assets tracked."
+
+      - name: Verify main carries builtin HVS assets
+        if: ${{ inputs.with_hvs_assets }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f codec-l2hc/src/main/assets/hvs/hrtfConfig.bin
+          test -f codec-l2hc/src/main/assets/hvs/hvs_config.xml
+          test -f app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so
+          if grep -Eq '^hvsBuiltinAssets=false$' gradle.properties; then
+            echo "::error::main 分支应启用内置 HVS 资产（不能设置 hvsBuiltinAssets=false）"
+            exit 1
+          fi
+          echo "main asset check passed."
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37.0" \
+            "platforms;android-37.2" \
+            "build-tools;36.0.0" \
+            "ndk;30.0.16138531" \
+            "cmake;4.1.2"
+
+      - name: Run unit tests and build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :codec-l2hc:testDebugUnitTest :app:assembleDebug \
+            --no-daemon --stacktrace \
+            "-PhvsBuiltinAssets=${{ inputs.with_hvs_assets }}"
+
+      - name: Prepare APK artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          cp app/build/outputs/apk/debug/app-debug.apk "artifact/${{ inputs.artifact_name }}.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: artifact/*.apk
+          if-no-files-found: error
