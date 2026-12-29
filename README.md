@@ -9,7 +9,7 @@
 |---|---|---|---|
 | Samsung Galaxy Buds | SSC 48 kHz、SSC UHQ 96 kHz | Dolby Spatializer | 通过 Galaxy Buds 管理器的会话实现转头与点头 |
 | Apple AirPods | AAC-ELD 48 kHz | Dolby Spatializer | 通过 HyperOS 自带的 AirPods 通道实现转头与点头 |
-| Huawei FreeClip 2 | L2HC 2.0 48/96 kHz，最高 960 kbps（高于耳机声明的 320 档位） | 华为 HVS 1.5（48 kHz，高清空间音频） | 跟随/固定，通过华为 MBB 会话读取 IMU |
+| Huawei FreeClip 2 | L2HC 2.0 48/96 kHz，最高 960 kbps（超频档位） | HVS 1.5 扩展（48 kHz，高清空间音频） | 跟随/固定，通过华为 MBB 会话读取 IMU |
 
 已在 Galaxy Buds4 Pro、AirPods Pro 3 和华为 FreeClip 2 上测试。
 
@@ -29,26 +29,17 @@
 ### 华为 L2HC 2.0（FreeClip 2）
 
 - **48 kHz 与 96 kHz 的 L2HC 2.0。** 注册为厂商编解码器索引 16，codec ID `0x0000004c37027dff`（vendor `0x027d`，codec `0x4c37`），24 位，按华为协议栈的方式协商。采样率跟随系统开发者选项“蓝牙音频采样率”，并在连接间记住；切换采样率会自动重新协商并重启会话，无需重新连接。
-- **协议栈原生编码路径。** 复用协议栈自身的华为 `libl2hcV2.so` 编码器，并通过协议栈正常的入队路径发送数据包——不启用 offload，也不走单独的直接通道。若 `/data/misc/bluetooth/libl2hcV2.so` 存在，则优先从该路径加载；否则使用 APK 内置副本。
-- **比特率档位。** 开发者选项新增“L2HC 播放质量”，措辞与 LDAC 相同：
+- **软件编码与协议栈发包。** L2HC 编码器由开源洁净室项目 [l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom) 提供，以 `libl2hcV2.so` 形式由本模块加载并在 CPU 上编码；编码后的帧通过蓝牙协议栈正常的 enqueue 路径发送，不启用 offload，也不走单独的直接通道。若遇到声音异常，可将其他来源的 `libl2hcV2.so` 放到 `/data/misc/bluetooth/libl2hcV2.so` 进行替换测试（模块会优先加载该外置文件）；删除该文件即可恢复 APK 内置版本。
+- **码率档位。** 开发者选项提供“L2HC 播放质量”设置，档位会按耳机声明的能力动态生成，并额外提供未声明档位的“超频档位”。L2HC 2.0 的标准码率档位为 96/144/192/256/320/528/640/960 kbps；FreeClip 2 的 CIE 仅声明 320/192/144 kbps（掩码 `0x0160`）和 24 位深度。选择超出耳机声明的档位时，实际码率会超过耳机声明的解码能力上限——测试中 640/960 kbps 在 FreeClip 2 上可以出声，但不保证其他耳机或长期稳定；保守使用建议停留在声明范围内的档位或自适应档。1500 kbps 等更高档位需要耳机侧与控制器专属支持，仅靠主机端无法实现。
 
-| 设置 | 比特率 | 相对耳机声明能力 |
-|---|---|---|
-| 自适应比特率 | 960 → 640 → 320 → 192 kbps | 从最高档开始，ACL 拥塞时逐级下降，长时间稳定后恢复 |
-| 音质优先（960） | 960 kbps | 标准 L2HC 档位，高于耳机声明的 320 kbps |
-| 音质优先（640） | 640 kbps | 标准 L2HC 档位，高于耳机声明的 320 kbps |
-| 平衡 | 320 kbps | 声明能力范围内的最高档 |
-| 连接优先 | 192 kbps | 在声明能力范围内 |
+#### HVS 1.5 高清空间音频扩展
 
-- **能力上限与超出耳机声明的档位。** L2HC 2.0 定义了八档比特率阶梯（960/640/528/320/256/192/144/96 kbps），因此 640 和 960 是 L2HC 标准码率——并非对编解码器超频。FreeClip 2 的 CIE 仅声明 320/192/144 kbps（掩码 `0x0160`）和 24 位深度，从未声明 640 或 960；因此选择这些档位会让**耳机**运行在超出其声明能力的状态。测试中表现稳定，但不保证其他耳机也如此。此前约 32 帧后出现的提前 ABORT，是因为 CIE 宣告了耳机从未声明过的采样率/比特率组合（`0x0F70`），而非比特率本身导致；目前 96 kHz 和 960 kbps 均已验证稳定。据第三方评测，FreeClip 2 在 HarmonyOS NEXT 上还可达到 1500 kbps，但该档位需要耳机侧能力协商、厂商属性、UHD 配置以及本手机不具备的控制器专属固件支持——仅靠主机端无法实现。保守起见，建议选择 320 kbps 或自适应档位。
+HVS 1.5 是 L2HC 链路的高清空间音频扩展，由手机侧在 L2HC 编码前处理 PCM。
 
-### 华为 HVS 1.5 高清空间音频（FreeClip 2）
-
-- **手机侧 HVS 1.5 渲染。** 华为 HVS 1.5 库在 L2HC 编码前介入，使用华为 `libaudio_hvs_1_5.so`、HRTF/混响数据与房间配置。仅支持 48 kHz 立体声；96 kHz L2HC 会话会绕过 HVS。模式包括关闭、跟随（头部追踪）和固定。声场预设包括默认、听书、影院、音乐厅，映射到华为的房间配置；对 FreeClip 2 还会自动选择佩戴模式（半入耳，共 25 个房间条目，覆盖五种佩戴模式）。
+- **手机侧渲染。** 华为 HVS 1.5 库通过 `libaudio_hvs_1_5.so`、HRTF/混响数据与房间配置工作。仅支持 48 kHz 立体声；96 kHz L2HC 会话会绕过 HVS。模式包括关闭、跟随（头部追踪）和固定。声场预设包括默认、听书、影院、音乐厅，映射到华为的房间配置；对 FreeClip 2 还会自动选择佩戴模式（半入耳，共 25 个房间条目，覆盖五种佩戴模式）。
 - **基于华为 MBB 会话的头部追踪。** 耳机 IMU 姿态通过华为 MBB SPP 协议接收，并在跟随模式下作为 HVS 四元数应用。跟随/固定切换、佩戴检测（追踪时需双耳佩戴）、暂停/恢复和原点重置均由蓝牙进程处理。
 - **华为智慧音频集成。** 模块通过 DexKit hook 华为智慧音频 App（`com.huawei.smartaudio`，已在 2.0.7.321 测试），在不依赖华为 AAM 服务的情况下显示“高清空间音频”卡片：关闭 / 跟随 / 固定、四种声场预设、音质偏好（声音质量优先 / 连接质量优先）以及双连接互斥，都会跟随蓝牙进程中的 L2HC/HVS 状态。蓝牙进程始终是唯一状态来源。
-- **HVS 资产与回退。** 优先使用完整的外置 HVS 资产组：`/data/misc/bluetooth/libaudio_hvs_1_5.so` 以及包含 `hrtfConfig.bin`、`reverbConfig.bin`、`hvs_config.xml` 和 `room_00.bin`–`room_24.bin` 的 `/data/misc/bluetooth/hvs/`。资产组会整体校验，不会跨组混用。在 `main` 分支上，若外置组缺失或不完整，则会从 APK 原生库目录加载内置闭源 HVS 库，并将内置 HVS 资产释放到 `/data/misc/bluetooth/hvs_builtin` 使用。若两组均不可用，HVS 会以 fail-closed 方式停用，智慧音频路径在可用时回退到普通/独立空间音频。`oss` 分支不含内置 HVS 资产。
-
+- **资产与回退。** 本分支不内置 HVS 闭源库或资产，需要提供完整的外置资产组：`/data/misc/bluetooth/libaudio_hvs_1_5.so` 以及包含 `hrtfConfig.bin`、`reverbConfig.bin`、`hvs_config.xml` 和 `room_00.bin`–`room_24.bin` 的 `/data/misc/bluetooth/hvs/`。资产组会整体校验，不会跨组混用。若外置组缺失或不完整，HVS 会以 fail-closed 方式关闭，并在可用时回退到智慧音频的普通/独立空间音频路径；自用的 `main` 分支会额外内置 HVS 闭源库与资产，在外置组不可用时使用内置组兜底。
 ### 空间音频与头部追踪
 
 - **渲染。** 编码前，PCM 会经过手机的 Dolby Spatializer，通过 AIDL 音频效果 HAL 按系统 Spatializer 的方式调用。启用 HVS 时，华为 L2HC 会话则改为使用上文所述的 HVS 1.5 阶段。
@@ -88,8 +79,8 @@ GitHub Actions 运行：
 ## 环境要求
 
 - SSC 和 AAC-ELD 不需要仓库之外的任何内容：两个编码器均从源码构建。
-- L2HC 使用华为 `libl2hcV2.so`，已随仓库提供在 `app/src/main/jniLibs/arm64-v8a/`。若设备本地存在 `/data/misc/bluetooth/libl2hcV2.so`，则优先使用该副本。
-- 高清空间音频使用华为闭源 HVS 1.5 库与数据文件。它们仅在 `main` 分支内置（位于 `app/src/main/jniLibs/arm64-v8a/` 与 `codec-l2hc/src/main/assets/hvs/`）；`oss` 有意不包含这些文件。在 `oss` 上，可将完整外置组放到 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 与 `/data/misc/bluetooth/hvs/` 以启用 HVS，或让模块回退到普通空间音频。
+- L2HC 编码器来自开源洁净室项目 [l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom)，以 `libl2hcV2.so` 随仓库提供在 `app/src/main/jniLibs/arm64-v8a/`。若声音异常，可将其他来源的 `libl2hcV2.so` 放到 `/data/misc/bluetooth/libl2hcV2.so` 进行替换测试；该外置文件会被优先加载，删除后恢复内置版本。
+- 高清空间音频使用的华为闭源 HVS 1.5 库与数据文件不包含在本分支中；请将完整外置组放到 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 与 `/data/misc/bluetooth/hvs/` 以启用 HVS，未提供或资产不完整时模块会回退到普通空间音频（`main` 自用分支会额外内置这些资产用于兜底）。
 - Android SDK platform 37、NDK `30.0.16138531`、CMake 4.1.2、JDK 25。
 
 ## 构建与安装
@@ -100,7 +91,7 @@ GitHub Actions 运行：
 scripts/host-tests.sh                   # 主机原生单元测试（clang，ASan/UBSan）
 ```
 
-在 `main` 上使用 `-PhvsBuiltinAssets=false` 可构建不内置 HVS 的变体；传入 `-PhvsBuiltinAssets=true` 可在资产存在时强制走内置路径。
+`oss` 默认 `hvsBuiltinAssets=false`，不内置 HVS 资产；如需在带资产的分支上构建不内置 HVS 的变体，可使用 `-PhvsBuiltinAssets=false`，传入 `-PhvsBuiltinAssets=true` 可在资产存在时强制走内置路径。
 
 在 LSPosed 中启用模块并勾选作用域：
 
@@ -155,11 +146,11 @@ codec-ssc/                Galaxy Buds 的 SSC：编解码器插件、编码管�
                           Buds 姿态采集
 codec-aeld/               AirPods 的 AAC-ELD：编解码器插件、FDK 编码器、AU/RTP 打包、AACP
                           运动会话、AirPods 设置页面
-codec-l2hc/               华为耳机的 L2HC 2.0：编解码器插件、华为厂商编码器绑定、
+codec-l2hc/               华为耳机的 L2HC 2.0：编解码器插件、开源 L2HC 编码器绑定、
                           48/96 kHz 协商、比特率阶梯与自适应、HVS 1.5 阶段、
                           MBB/SPP 头部追踪客户端、华为智慧音频桥接、设置质量桥接
 app/                      LSPosed 入口以及链接核心和各编解码器的原生库；
-                          闭源 HVS 库/资产仅在 main 分支存在
+                          本分支不包含闭源 HVS 库/资产（main 自用分支内置）
 spatializer-zn/           可选 KernelSU 模块（Zygisk Next，音频 HAL）：软件 A2DP 上的系统
                           Spatializer；参见 docs/spatializer.md
 scripts/host-tests.sh     所有模块的主机原生测试（src/test/cpp）
@@ -183,7 +174,7 @@ Copyright (C) 2026 wxxsfxyzm
 
 本程序为自由软件：你可以根据自由软件基金会发布的 GNU 通用公共许可证（GPL）第 3 版或（按你的选择）任何更新版本条款重新分发和/或修改本程序。分发本程序是希望其有用，但不提供任何担保；甚至不提供适销性或特定用途适用性的默示担保。详见 [LICENSE](LICENSE)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-专有的华为 `libl2hcV2.so` 以及 `main` 分支上的闭源 HVS 库/资产不受 GPL 覆盖；`oss` 分支不包含它们。
+L2HC 编码器（`libl2hcV2.so`）来自 MIT 许可的开源洁净室项目 [l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom)；华为 HVS 1.5 闭源库与资源文件不在本分支内，也不受 GPL 覆盖。
 
 ### GNU GPL 第 3 版第 7 条附加许可
 
