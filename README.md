@@ -59,17 +59,6 @@ HVS 1.5 是 L2HC 链路的高清空间音频扩展，由手机侧在 L2HC 编码
 - 开发者选项会将 SSC、AAC-ELD 和 L2HC 列为蓝牙编解码器，并为 SSC 和 L2HC 提供播放质量设置。
 - 设备详情页会标注当前使用的编解码器。
 
-## 分支、构建变体与 CI
-
-- **`oss`** —— 面向向上游提交 PR 的纯源码开发分支。不包含闭源华为 HVS 库或资产，并在 `gradle.properties` 中设置 `hvsBuiltinAssets=false`。仍可在设备上提供外置 HVS 资产。
-- **`main`** —— 自用/发布分支。由 GitHub Actions 从 `oss` 同步，并叠加闭源 HVS 库/资产与 `hvsBuiltinAssets=true`，构建时使用内置 HVS 资产组。
-- `build.gradle` 接受 `-PhvsBuiltinAssets=true|false`；分支默认值来自 `gradle.properties`。
-
-GitHub Actions 运行：
-- `OSS CI`（推送到 `oss` 及向 `oss` 提交 PR 时）：拒绝提交闭源 HVS 资产，要求 `hvsBuiltinAssets=false`，运行单元测试并构建不含资产的 debug APK。
-- `Sync OSS to Main`（推送到 `oss` 时）：将 `oss` 合并进 `main`，从上一个 `main` 恢复闭源 HVS 资产并设置 `hvsBuiltinAssets=true`，然后构建内置资产的 debug APK。
-- `Main Build`（`main` 推送/手动触发时）：构建内置资产的 debug APK。
-
 ## 支持的设备
 
 **仅支持 arm64 上的小米 HyperOS 4（Android 17，API 37）**，并需 LSPosed（libxposed API 102）。其他 ROM（包括其他 Android 17 构建）均不支持：本模块依赖 HyperOS 的特性，例如小米音频 HAL 中的 Dolby Spatializer、音频 HAL 对 A2DP 软件会话的处理、HyperOS 设置中的开发者选项、设备页面与 AirPods 页面、HyperOS 的 AirPods 服务，以及小米蓝牙协议栈中的 MiniDebugInfo。
@@ -91,7 +80,7 @@ GitHub Actions 运行：
 scripts/host-tests.sh                   # 主机原生单元测试（clang，ASan/UBSan）
 ```
 
-`oss` 默认 `hvsBuiltinAssets=false`，不内置 HVS 资产；如需在带资产的分支上构建不内置 HVS 的变体，可使用 `-PhvsBuiltinAssets=false`，传入 `-PhvsBuiltinAssets=true` 可在资产存在时强制走内置路径。
+默认构建不内置 HVS 资产（`hvsBuiltinAssets=false`）；如需启用内置路径，可传入 `-PhvsBuiltinAssets=true` 并在对应源码目录提供 HVS 库与资产。
 
 在 LSPosed 中启用模块并勾选作用域：
 
@@ -108,7 +97,7 @@ scripts/host-tests.sh                   # 主机原生单元测试（clang，ASa
 
 随后重启蓝牙、Galaxy Buds 管理器、`com.xiaomi.bluetooth` 和华为智慧音频（或重启手机）。LSPosed 不会为已启用的模块自动添加新的作用域条目：更新新增作用域后需手动勾选。
 
-手动安装外置 HVS 时，蓝牙进程必须能够读取 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 和 `/data/misc/bluetooth/hvs/` 下的完整资产组：
+使用 HVS 时，蓝牙进程必须能够读取 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 和 `/data/misc/bluetooth/hvs/` 下的完整资产组：
 
 ```text
 /data/misc/bluetooth/libaudio_hvs_1_5.so
