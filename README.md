@@ -39,7 +39,7 @@ HVS 1.5 是 L2HC 链路的高清空间音频扩展，由手机侧在 L2HC 编码
 - **手机侧渲染。** 华为 HVS 1.5 库通过 `libaudio_hvs_1_5.so`、HRTF/混响数据与房间配置工作。仅支持 48 kHz 立体声；96 kHz L2HC 会话会绕过 HVS。模式包括关闭、跟随（头部追踪）和固定。声场预设包括默认、听书、影院、音乐厅，映射到华为的房间配置；对 FreeClip 2 还会自动选择佩戴模式（半入耳，共 25 个房间条目，覆盖五种佩戴模式）。
 - **基于华为 MBB 会话的头部追踪。** 耳机 IMU 姿态通过华为 MBB SPP 协议接收，并在跟随模式下作为 HVS 四元数应用。跟随/固定切换、佩戴检测（追踪时需双耳佩戴）、暂停/恢复和原点重置均由蓝牙进程处理。
 - **华为智慧音频集成。** 模块通过 DexKit hook 华为智慧音频 App（`com.huawei.smartaudio`，已在 2.0.7.321 测试），在不依赖华为 AAM 服务的情况下显示“高清空间音频”卡片：关闭 / 跟随 / 固定、四种声场预设、音质偏好（声音质量优先 / 连接质量优先）以及双连接互斥，都会跟随蓝牙进程中的 L2HC/HVS 状态。蓝牙进程始终是唯一状态来源。
-- **资产与回退。** 本分支不内置 HVS 闭源库或资产，需要提供完整的外置资产组：`/data/misc/bluetooth/libaudio_hvs_1_5.so` 以及包含 `hrtfConfig.bin`、`reverbConfig.bin`、`hvs_config.xml` 和 `room_00.bin`–`room_24.bin` 的 `/data/misc/bluetooth/hvs/`。资产组会整体校验，不会跨组混用。若外置组缺失或不完整，HVS 会以 fail-closed 方式关闭，并在可用时回退到智慧音频的普通/独立空间音频路径；自用的 `main` 分支会额外内置 HVS 闭源库与资产，在外置组不可用时使用内置组兜底。
+- **资产与回退。** 本仓库不内置 HVS 闭源库或资产，需要提供完整的外置资产组：`/data/misc/bluetooth/libaudio_hvs_1_5.so` 以及包含 `hrtfConfig.bin`、`reverbConfig.bin`、`hvs_config.xml` 和 `room_00.bin`–`room_24.bin` 的 `/data/misc/bluetooth/hvs/`。资产组会整体校验，不会跨组混用。若外置组缺失或不完整，HVS 会以 fail-closed 方式关闭，并在可用时回退到智慧音频的普通/独立空间音频路径。
 ### 空间音频与头部追踪
 
 - **渲染。** 编码前，PCM 会经过手机的 Dolby Spatializer，通过 AIDL 音频效果 HAL 按系统 Spatializer 的方式调用。启用 HVS 时，华为 L2HC 会话则改为使用上文所述的 HVS 1.5 阶段。
@@ -80,7 +80,7 @@ GitHub Actions 运行：
 
 - SSC 和 AAC-ELD 不需要仓库之外的任何内容：两个编码器均从源码构建。
 - L2HC 编码器来自开源洁净室项目 [l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom)，以 `libl2hcV2.so` 随仓库提供在 `app/src/main/jniLibs/arm64-v8a/`。若声音异常，可将其他来源的 `libl2hcV2.so` 放到 `/data/misc/bluetooth/libl2hcV2.so` 进行替换测试；该外置文件会被优先加载，删除后恢复内置版本。
-- 高清空间音频使用的华为闭源 HVS 1.5 库与数据文件不包含在本分支中；请将完整外置组放到 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 与 `/data/misc/bluetooth/hvs/` 以启用 HVS，未提供或资产不完整时模块会回退到普通空间音频（`main` 自用分支会额外内置这些资产用于兜底）。
+- 高清空间音频使用的华为闭源 HVS 1.5 库与数据文件不包含在本仓库中；请将完整外置组放到 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 与 `/data/misc/bluetooth/hvs/` 以启用 HVS，未提供或资产不完整时模块会回退到普通空间音频。
 - Android SDK platform 37、NDK `30.0.16138531`、CMake 4.1.2、JDK 25。
 
 ## 构建与安装
@@ -118,7 +118,7 @@ scripts/host-tests.sh                   # 主机原生单元测试（clang，ASa
 /data/misc/bluetooth/hvs/room_00.bin ... room_24.bin
 ```
 
-必须提供完整资产组；模块不会在外置组和内置组之间混用文件。
+必须提供完整资产组；模块不会混合使用不同来源的资产文件。
 
 ## 保持 Galaxy Wearable 与 Galaxy Buds 管理器运行
 
@@ -150,7 +150,7 @@ codec-l2hc/               华为耳机的 L2HC 2.0：编解码器插件、开源
                           48/96 kHz 协商、比特率阶梯与自适应、HVS 1.5 阶段、
                           MBB/SPP 头部追踪客户端、华为智慧音频桥接、设置质量桥接
 app/                      LSPosed 入口以及链接核心和各编解码器的原生库；
-                          本分支不包含闭源 HVS 库/资产（main 自用分支内置）
+                          HVS 闭源库/资产不随仓库提供
 spatializer-zn/           可选 KernelSU 模块（Zygisk Next，音频 HAL）：软件 A2DP 上的系统
                           Spatializer；参见 docs/spatializer.md
 scripts/host-tests.sh     所有模块的主机原生测试（src/test/cpp）
@@ -174,7 +174,7 @@ Copyright (C) 2026 wxxsfxyzm
 
 本程序为自由软件：你可以根据自由软件基金会发布的 GNU 通用公共许可证（GPL）第 3 版或（按你的选择）任何更新版本条款重新分发和/或修改本程序。分发本程序是希望其有用，但不提供任何担保；甚至不提供适销性或特定用途适用性的默示担保。详见 [LICENSE](LICENSE)，第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-L2HC 编码器（`libl2hcV2.so`）来自 MIT 许可的开源洁净室项目 [l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom)；华为 HVS 1.5 闭源库与资源文件不在本分支内，也不受 GPL 覆盖。
+L2HC 编码器（`libl2hcV2.so`）来自 MIT 许可的开源洁净室项目 [l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom)；华为 HVS 1.5 闭源库与资源文件不在本仓库内，也不受 GPL 覆盖。
 
 ### GNU GPL 第 3 版第 7 条附加许可
 
