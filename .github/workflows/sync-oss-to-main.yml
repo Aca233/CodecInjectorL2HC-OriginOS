@@ -53,7 +53,7 @@ jobs:
             exit 0
           fi
 
-          git merge --no-ff --no-edit origin/oss -m "chore: sync oss into main (极昼D)"
+          git merge --no-ff origin/oss -m "chore: sync oss into main (极昼D)"
 
           # oss 带有闭源资产删除提交；合并后恢复 main 独有的 HVS 资产。
           git checkout "$OLD_MAIN" -- \
