@@ -2,10 +2,20 @@
 // library by app/src/main/cpp/CMakeLists.txt), plus the Java feature.
 plugins { id "com.android.library" }
 
+// 内置 HVS 资产开关（极昼D）：true=允许读取/释放 APK 内置的华为 HVS 资产与库；
+// false=完全不读内置组，HVS 只走 /data/misc/bluetooth 外置组。
+// 可在 gradle.properties 或命令行 -PhvsBuiltinAssets=false 覆盖。
+def hvsBuiltinAssetsProp = project.findProperty("hvsBuiltinAssets")
+def hvsBuiltinAssets = hvsBuiltinAssetsProp == null
+        ? true : hvsBuiltinAssetsProp.toString().trim().toBoolean()
+
 android {
     namespace "io.github.wxxsfxyzm.codecinjector.l2hc"
     compileSdk 37
-    defaultConfig { minSdk 37 }
+    defaultConfig {
+        minSdk 37
+        buildConfigField "boolean", "HVS_BUILTIN_ASSETS", "${hvsBuiltinAssets}"
+    }
     buildFeatures { buildConfig true }
 }
 

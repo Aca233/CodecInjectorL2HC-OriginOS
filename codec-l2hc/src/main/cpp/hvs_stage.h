@@ -13,6 +13,10 @@ namespace hvs {
 // 总开关：关闭时完全旁路，不加载库/资产，不影响现有 L2HC 2.0。
 void set_enabled(bool enabled);
 bool enabled();
+// 内置 HVS 资产/库开关（极昼D）：false 时只尝试外置组，
+// 不读取 APK 内置的 libaudio_hvs_1_5.so 与 /data/misc/bluetooth/hvs_builtin。
+void set_builtin_enabled(bool enabled);
+bool builtin_enabled();
 // fail-closed 故障码/名称与当前资产来源（0=无，1=外置，2=内置）；供 JNI/UI 诊断（极昼D）。
 int fault();
 const char* fault_name();

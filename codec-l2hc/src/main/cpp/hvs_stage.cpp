@@ -99,6 +99,8 @@ uint8_t* g_room_cache = nullptr;
 alignas(8) uint8_t g_config[kBlobSize];
 bool g_ready = false;
 std::atomic<bool> g_enabled{false};
+// 内置 HVS 资产/库开关（极昼D）：默认 true，由 Java 按 BuildConfig.HVS_BUILTIN_ASSETS 下发。
+std::atomic<bool> g_builtin_enabled{true};
 bool g_prefilled = false;
 int g_mode = 2;
 int g_room = 0;
@@ -404,11 +406,14 @@ bool setup_state_locked() {
 // 外置组优先（/data/misc/bluetooth/libaudio_hvs_1_5.so + hvs），
 // 整组失败后再用内置组（sibling so + /data/misc/bluetooth/hvs_builtin）；
 // 不允许跨组拼资产，两组都失败则保持关闭（极昼D）。
+// 内置开关为 false 时不尝试内置组，也不探测 sibling 库/内置目录（极昼D）。
 bool ensure_init_locked() {
     if (g_ready) return true;
     if (g_lib || g_state || g_scratch || g_hrtf || g_reverb) close_locked();
     const int groups[] = {kSourceExternal, kSourceBuiltin};
-    for (int group : groups) {
+    const int group_count = g_builtin_enabled.load(std::memory_order_acquire) ? 2 : 1;
+    for (int gi = 0; gi < group_count; ++gi) {
+        const int group = groups[gi];
         const bool external = group == kSourceExternal;
         const char* const group_name = external ? "external" : "builtin";
         char dir[512] = {0};
@@ -665,6 +670,15 @@ void set_enabled(bool on) {
 bool enabled() {
     // 36Hz HID hook / 100Hz 音频路径先走无锁快路径，避免与 DSP Apply 争用 g_lock。
     return g_enabled.load(std::memory_order_acquire);
+}
+
+void set_builtin_enabled(bool enabled) {
+    g_builtin_enabled.store(enabled, std::memory_order_release);
+    HVS_LOGI("stage=hvs event=builtin_switch enabled=%d", enabled ? 1 : 0);
+}
+
+bool builtin_enabled() {
+    return g_builtin_enabled.load(std::memory_order_acquire);
 }
 
 void set_mode(int m) {

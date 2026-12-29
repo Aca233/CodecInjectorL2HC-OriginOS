@@ -47,11 +47,17 @@ final class HvsAssetInstaller {
     }
 
     static boolean isReady() {
-        return installed;
+        // 内置开关为 false 时无需等待释放，直接视为就绪（HVS 走外置组，native 侧 fail-closed）。
+        return !BuildConfig.HVS_BUILTIN_ASSETS || installed;
     }
 
     /** 后台释放资产，避免在蓝牙进程启动路径上同步读取整个 APK（极昼D）。 */
     static void installAsync(Context context, java.util.function.Consumer<Boolean> callback) {
+        if (!BuildConfig.HVS_BUILTIN_ASSETS) {
+            L2hcFeature.log("stage=hvs_asset event=builtin_disabled skip_install");
+            callback.accept(true);
+            return;
+        }
         if (installed) {
             callback.accept(true);
             return;
@@ -66,6 +72,7 @@ final class HvsAssetInstaller {
     }
 
     static synchronized boolean ensureInstalled(Context context) {
+        if (!BuildConfig.HVS_BUILTIN_ASSETS) return true;
         if (installed) return true;
         if (context == null) return false;
         File apk = findModuleApk(context);

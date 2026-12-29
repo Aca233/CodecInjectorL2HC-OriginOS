@@ -43,6 +43,8 @@ final class HvsController {
     }
 
     static void install(final BluetoothHost host, SharedPreferences prefs) {
+        // 内置 HVS 资产开关（极昼D）：必须在任何启用/释放动作前下发给 native。
+        L2hcNative.nativeSetHvsBuiltinEnabled(BuildConfig.HVS_BUILTIN_ASSETS);
         final L2hcMbbSpatial mbb = L2hcMbbSpatial.get();
         mbb.configure(host.context, host.handler, () -> {
             try {

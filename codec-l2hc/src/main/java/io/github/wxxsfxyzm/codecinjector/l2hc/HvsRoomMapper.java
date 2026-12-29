@@ -159,6 +159,8 @@ public final class HvsRoomMapper {
 
     private static int readConfigAttribute(Pattern pattern, int fallback) {
         for (String path : CONFIG_CANDIDATES) {
+            // 内置开关为 false 时不读 APK 内置释放出的 hvs_builtin 配置（极昼D）。
+            if (!BuildConfig.HVS_BUILTIN_ASSETS && path.contains("/hvs_builtin/")) continue;
             File file = new File(path);
             if (!file.isFile() || !file.canRead()) continue;
             try (FileInputStream input = new FileInputStream(file)) {
