@@ -34,7 +34,8 @@ using SizedDelete = void (*)(void*, size_t);
 using IsSupported = bool (*)(void*, int32_t);
 using CodecInfo = bool (*)(int32_t, void*, uint8_t*, void*);
 // A2dpCodecConfigExt::setCodecConfig(const uint8_t* peer, bool is_cap, uint8_t* result)
-using SetCodecConfig = bool (*)(void*, const uint8_t*, bool, uint8_t*);
+// Returns tA2DP_STATUS (uint8_t, 0 = A2DP_SUCCESS).
+using SetCodecConfig = uint8_t (*)(void*, const uint8_t*, bool, uint8_t*);
 char g_image[512] = {};
 constexpr char kImageSuffix[] = "libbluetooth_jni.so";
 Hook hook;
@@ -520,21 +521,21 @@ bool route_codec_info_aidl(int32_t index, void* codec_id, uint8_t* caps, void* c
 // 对方块，先跑原协商（保持栈状态），再用从那个对方构造的真实已选配置覆盖 result。
 //
 //
-bool route_set_codec_config(void* self, const uint8_t* peer, bool is_cap, uint8_t* result) {
+uint8_t route_set_codec_config(void* self, const uint8_t* peer, bool is_cap, uint8_t* result) {
     const auto original = reinterpret_cast<SetCodecConfig>(set_codec_config_backup);
-    const bool accepted = original ? original(self, peer, is_cap, result) : false;
+    const uint8_t status = original ? original(self, peer, is_cap, result) : 0xffU;
     const CodecPlugin* plugin = peer ? codec_for_info(peer) : nullptr;
-    if (!plugin || !plugin->make_config || !result) return accepted;
+    if (!plugin || !plugin->make_config || !result) return status;
     // make_config 正好写 12 字节（vendor codec 信息元素）。
-    // 把这 12 字节清零，45 字节区域的其余部分不动。
+    // 把这 12 字节清零，其余区域不动。
     uint8_t config[12] = {0};
-    if (!plugin->make_config(self, peer, config)) return accepted;
+    if (!plugin->make_config(self, peer, config)) return status;
     memcpy(result, config, sizeof(config));
     if (logs_left(&vendor_logs)) {
         info("set_config_result", static_cast<int>(is_cap), plugin_index(*plugin));
         info("set_config_bytes", config[7], config[8]);
     }
-    return true;
+    return 0U;  // A2DP_SUCCESS (tA2DP_STATUS)
 }
 
 // 这版 ROM 上 Ext 类是存在的，尽管我们的 codec 通过基类注册：

@@ -10,6 +10,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Consumer;
 import org.junit.Test;
 
 public class OriginOsPortTest {
@@ -34,6 +35,28 @@ public class OriginOsPortTest {
     private static final class AmbiguousView {
         public void a1(FakeBundle b) {}
         public void b1(FakeBundle b) {}
+    }
+
+    @SuppressWarnings("unused")
+    private static final class DesugaredLambdaConfigView {
+        private FakeConfigBean captured;
+        // javac compiles a `this`-capturing lambda into a `private synthetic void lambda$...$0(FakeConfigBean)`
+        // matching SmartAudio v2.0.8.343 SoundPreferenceView.y1(ConfigBean) (ACC_SYNTHETIC | ACC_PRIVATE).
+        final Consumer<FakeConfigBean> onConfig = cfg -> captured = cfg;
+    }
+
+    @SuppressWarnings("unused")
+    private static final class NonSyntheticBeatsSyntheticView {
+        private FakeConfigBean captured;
+        final Consumer<FakeConfigBean> onConfig = cfg -> captured = cfg;
+        public void realHandler(FakeConfigBean cfg) { captured = cfg; }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class AmbiguousSyntheticView {
+        private FakeConfigBean captured;
+        final Consumer<FakeConfigBean> first = cfg -> captured = cfg;
+        final Consumer<FakeConfigBean> second = cfg -> captured = cfg;
     }
 
     @SuppressWarnings("unused")
@@ -73,6 +96,24 @@ public class OriginOsPortTest {
         Method ambiguous = HvsSmartAudioQualityHooks.resolveUniqueInstanceMethod(
                 AmbiguousView.class, void.class, FakeBundle.class, "j5");
         assertNull(ambiguous);
+    }
+
+    @Test public void resolvesSyntheticDesugaredLambdaMethodAsFallback() {
+        Method synthetic = HvsSmartAudioQualityHooks.resolveUniqueInstanceMethod(
+                DesugaredLambdaConfigView.class, void.class, FakeConfigBean.class, "z1");
+        assertNotNull(synthetic);
+        assertTrue(synthetic.isSynthetic());
+        assertFalse(synthetic.isBridge());
+
+        Method preferredReal = HvsSmartAudioQualityHooks.resolveUniqueInstanceMethod(
+                NonSyntheticBeatsSyntheticView.class, void.class, FakeConfigBean.class, "z1");
+        assertNotNull(preferredReal);
+        assertEquals("realHandler", preferredReal.getName());
+        assertFalse(preferredReal.isSynthetic());
+
+        Method ambiguousSynthetic = HvsSmartAudioQualityHooks.resolveUniqueInstanceMethod(
+                AmbiguousSyntheticView.class, void.class, FakeConfigBean.class, "z1");
+        assertNull(ambiguousSynthetic);
     }
 
     @Test public void hidGuardResolvesMInputDevicesAcrossThreeEmptyMaps() {

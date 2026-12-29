@@ -951,7 +951,9 @@ final class HvsSmartAudioQualityHooks {
     /**
      * Resolves an obfuscated single-parameter instance method by preferred name first, then by
      * unique non-static/non-synthetic signature on the declared class (walking superclasses if not
-     * declared directly). Handles R8 method renames across SmartAudio releases (e.g. j5->i5, z1->y1).
+     * declared directly), and finally falling back to a unique non-static synthetic non-bridge
+     * method (e.g. desugared lambda bodies like SmartAudio v2.0.8.343 SoundPreferenceView.y1
+     * which carries ACC_SYNTHETIC | ACC_PRIVATE).
      */
     static Method resolveUniqueInstanceMethod(Class<?> cls, Class<?> returnType,
             Class<?> paramType, String preferredName) {
@@ -972,6 +974,20 @@ final class HvsSmartAudioQualityHooks {
             List<Method> matches = new ArrayList<>();
             for (Method m : c.getDeclaredMethods()) {
                 if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) {
+                    continue;
+                }
+                if (m.getReturnType() != returnType) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 1 && ps[0] == paramType) matches.add(m);
+            }
+            if (matches.size() == 1) return matches.get(0);
+            if (matches.size() > 1) return null;
+        }
+        // Fallback: allow a unique non-static synthetic non-bridge method (desugared lambda body).
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            List<Method> matches = new ArrayList<>();
+            for (Method m : c.getDeclaredMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) || !m.isSynthetic() || m.isBridge()) {
                     continue;
                 }
                 if (m.getReturnType() != returnType) continue;
