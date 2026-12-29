@@ -69,7 +69,7 @@ HVS 1.5 是 L2HC 链路的高清空间音频扩展，由手机侧在 L2HC 编码
 
 - SSC 和 AAC-ELD 不需要仓库之外的任何内容：两个编码器均从源码构建。
 - L2HC 编码器来自开源洁净室项目 [l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom)，以 `libl2hcV2.so` 随仓库提供在 `app/src/main/jniLibs/arm64-v8a/`。若声音异常，可将其他来源的 `libl2hcV2.so` 放到 `/data/misc/bluetooth/libl2hcV2.so` 进行替换测试；该外置文件会被优先加载，删除后恢复内置版本。
-- 高清空间音频使用的华为闭源 HVS 1.5 库与数据文件不包含在本仓库中；请将完整外置组放到 `/data/misc/bluetooth/libaudio_hvs_1_5.so` 与 `/data/misc/bluetooth/hvs/` 以启用 HVS，未提供或资产不完整时模块会回退到普通空间音频。
+- 高清空间音频使用华为闭源 HVS 1.5 资产组，本仓库不包含这些文件。请在设备上提供完整外置资产组：动态库 `/data/misc/bluetooth/libaudio_hvs_1_5.so`，以及 `/data/misc/bluetooth/hvs/` 下的 `hrtfConfig.bin`（HRTF 配置）、`reverbConfig.bin`（混响配置）、`hvs_config.xml`（HVS 配置文件）和 `room_00.bin`–`room_24.bin`（25 个房间配置，每个文件固定为 `0x3a58` 字节）。资产组按整组校验，不会跨组混用；未提供、缺文件或校验不完整时，模块会关闭 HVS 并回退到普通空间音频。
 - Android SDK platform 37、NDK `30.0.16138531`、CMake 4.1.2、JDK 25。
 
 ## 构建与安装
