@@ -9,7 +9,7 @@
 |---|---|---|---|
 | Samsung Galaxy Buds | SSC 48 kHz、SSC UHQ 96 kHz | Dolby Spatializer | 通过 Galaxy Buds 管理器的会话实现转头与点头 |
 | Apple AirPods | AAC-ELD 48 kHz | Dolby Spatializer | 通过 HyperOS 自带的 AirPods 通道实现转头与点头 |
-| Huawei FreeClip 2 | L2HC 2.0 48/96 kHz，最高 960 kbps（超频档位） | HVS 1.5 扩展（48 kHz，高清空间音频） | 跟随/固定，通过华为 MBB 会话读取 IMU |
+| Huawei FreeClip 2 | L2HC 2.0 48/96 kHz，最高 960 kbps（超频档位） | HVS 1.5 扩展（48 kHz，高清空间音频）；无 HVS 资产时回退独立空间音频（自动切 AAC） | 跟随/固定，通过华为 MBB 会话读取 IMU |
 
 已在 Galaxy Buds4 Pro、AirPods Pro 3 和华为 FreeClip 2 上测试。
 
@@ -40,9 +40,11 @@ HVS 1.5 是 L2HC 链路的高清空间音频扩展，由手机侧在 L2HC 编码
 - **基于华为 MBB 会话的头部追踪。** 耳机 IMU 姿态通过华为 MBB SPP 协议接收，并在跟随模式下作为 HVS 四元数应用。跟随/固定切换、佩戴检测（追踪时需双耳佩戴）、暂停/恢复和原点重置均由蓝牙进程处理。
 - **华为智慧音频集成。** 模块通过 DexKit hook 华为智慧音频 App（`com.huawei.smartaudio`，已在 2.0.7.321 测试），在不依赖华为 AAM 服务的情况下显示“高清空间音频”卡片：关闭 / 跟随 / 固定、四种声场预设、音质偏好（声音质量优先 / 连接质量优先）以及双连接互斥，都会跟随蓝牙进程中的 L2HC/HVS 状态。蓝牙进程始终是唯一状态来源。
 - **资产与回退。** 本仓库不内置 HVS 闭源库或资产，需要提供完整的外置资产组：`/data/misc/bluetooth/libaudio_hvs_1_5.so` 以及包含 `hrtfConfig.bin`、`reverbConfig.bin`、`hvs_config.xml` 和 `room_00.bin`–`room_24.bin` 的 `/data/misc/bluetooth/hvs/`。资产组会整体校验，不会跨组混用。若外置组缺失或不完整，HVS 会以 fail-closed 方式关闭，并在可用时回退到智慧音频的普通/独立空间音频路径。
+
 ### 空间音频与头部追踪
 
 - **渲染。** 编码前，PCM 会经过手机的 Dolby Spatializer，通过 AIDL 音频效果 HAL 按系统 Spatializer 的方式调用。启用 HVS 时，华为 L2HC 会话则改为使用上文所述的 HVS 1.5 阶段。
+- **独立空间音频（HVS 资产不可用时的回退路径）。** 当 HVS 资产不可用、智慧音频显示“普通空间音频（独立空间音频）”卡片时，空间音频由耳机侧渲染（FreeClip 2 固件仅在 AAC 链路下实际渲染）：开启跟随/固定时会临时让 L2HC 退出编解码器选择并切换到 AAC，待 AAC 生效后再通过 MBB `2B B4` 下发对应模式；关闭时先发送 `2B B4` 关闭独立空间音频，再切回 L2HC。开启高清空间音频（HVS）时会退出独立空间音频状态并下发关闭命令，避免两套空间音频路径互斥。
 - **头部姿态。** 耳机姿态转换为头部偏航（转头）和俯仰（点头）：
   - Galaxy Buds：从 Galaxy Buds 管理器自身的 SPP 会话读取。
   - AirPods：通过 HyperOS 蓝牙服务（`com.xiaomi.bluetooth`）已持有的 AACP 通道订阅运动服务，因此其自带 AirPods 功能不受影响。
