@@ -53,6 +53,8 @@ final class L2hcNative {
 
     // ---- 高清空间音频 HVS 1.5（极昼D） ----
     static native void nativeSetHvsEnabled(boolean enabled);
+    /** 内置 HVS 资产/库开关：false 时只尝试外置组，不读 APK 内置资产（极昼D）。 */
+    static native void nativeSetHvsBuiltinEnabled(boolean enabled);
     /** HVS 目标耳机地址（6 字节，与 getAddress() 显示的段顺序一致），传 null 清除。 */
     static native void nativeSetHvsTargetAddr(byte[] mac);
     static native void nativeSetHvsMode(int mode);

@@ -1,0 +1,96 @@
+name: Sync OSS to Main
+
+on:
+  push:
+    branches: [oss]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-oss-to-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure git
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge oss into main and preserve closed HVS assets
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; echo "::error::sync script failed at line $LINENO (rc=$rc)"; exit $rc' ERR
+          git fetch origin oss main --force
+          git checkout -B main origin/main
+          OLD_MAIN="$(git rev-parse HEAD)"
+
+          # 首次同步前要求远端 main 已带有闭源 HVS 资产，避免 oss 中的删除提交把资产带掉；
+          # 恢复时统一从同步前的 main 取回。
+          if ! git cat-file -e "$OLD_MAIN:codec-l2hc/src/main/assets/hvs/hrtfConfig.bin" 2>/dev/null \
+            || ! git cat-file -e "$OLD_MAIN:app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so" 2>/dev/null; then
+            echo "::error::origin/main 缺少闭源 HVS 资产；请先把带资产的 main 推送到 origin，再运行同步。"
+            exit 1
+          fi
+
+          if git merge-base --is-ancestor origin/oss HEAD; then
+            echo "main 已包含 oss，无需同步。"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git merge --no-ff origin/oss -m "chore: sync oss into main (极昼D)"
+
+          # oss 带有闭源资产删除提交；合并后恢复 main 独有的 HVS 资产。
+          git checkout "$OLD_MAIN" -- \
+            codec-l2hc/src/main/assets/hvs \
+            app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so
+
+          # main 始终启用内置 HVS 资产（gradle.properties 默认 true）。
+          if grep -q '^hvsBuiltinAssets=' gradle.properties; then
+            sed -i 's/^hvsBuiltinAssets=.*/hvsBuiltinAssets=true/' gradle.properties
+          else
+            printf '\nhvsBuiltinAssets=true\n' >> gradle.properties
+          fi
+
+          git add -f codec-l2hc/src/main/assets/hvs \
+            app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so
+          git add gradle.properties
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: keep builtin HVS assets on main (极昼D)"
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push main
+        if: ${{ steps.merge.outputs.changed == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
+
+  build-main:
+    needs: sync
+    if: ${{ needs.sync.outputs.changed == 'true' }}
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: main
+      with_hvs_assets: true
+      guard_oss: false
+      artifact_name: codecinjector-main-debug

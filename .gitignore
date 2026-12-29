@@ -13,11 +13,12 @@ build/
 *.apk
 
 # Exception: the Huawei L2HC encoder is required at runtime by the l2hc plugin.
+# NOTE: 华为 HVS 库与资产只存在于自用分支 main；本分支不携带，禁止重新入库（极昼D）。
+/codec-l2hc/src/main/assets/hvs/
 # Deliberately version-controlled (user decision 2026-12-07); proprietary binary,
 # source unavailable -- do not redistribute outside this project.
 !/app/src/main/jniLibs/
 !/app/src/main/jniLibs/arm64-v8a/libl2hcV2.so
-!/app/src/main/jniLibs/arm64-v8a/libaudio_hvs_1_5.so
 *.aab
 *.jks
 *.keystore

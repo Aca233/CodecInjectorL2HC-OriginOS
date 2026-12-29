@@ -103,6 +103,13 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsEnabled(JNIEn
     l2hc::hvs::set_enabled(enabled == JNI_TRUE);
 }
 
+// 内置 HVS 资产开关（极昼D）：false 时 native 只尝试外置组。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsBuiltinEnabled(
+        JNIEnv*, jclass, jboolean enabled) {
+    l2hc::hvs::set_builtin_enabled(enabled == JNI_TRUE);
+}
+
 extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetHvsMode(JNIEnv*, jclass,
                                                                         jint mode) {

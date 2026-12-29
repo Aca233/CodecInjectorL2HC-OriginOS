@@ -1,0 +1,24 @@
+name: OSS CI
+
+on:
+  push:
+    branches: [oss]
+  pull_request:
+    branches: [oss]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oss-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-oss:
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.sha }}
+      with_hvs_assets: false
+      guard_oss: true
+      artifact_name: codecinjector-oss-debug
