@@ -167,7 +167,8 @@ final class HvsSmartAudioUiHooks {
             xposed.hook(setIndHvs).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         boolean on = Boolean.TRUE.equals(chain.getArg(0));
-                        if (on && isTargetContext(chain.getThisObject(), null)) {
+                        if (on && !HuaweiSmartAudioBridge.hvsFallbackIndependent
+                                && isTargetContext(chain.getThisObject(), null)) {
                             log("stage=smart_audio_spatial event=block_indhvs_widget arg=true");
                             return null;
                         }
@@ -178,7 +179,8 @@ final class HvsSmartAudioUiHooks {
             xposed.hook(setIndHvsFromMbb).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         boolean on = Boolean.TRUE.equals(chain.getArg(0));
-                        if (on && isTargetContext(chain.getThisObject(), null)) {
+                        if (on && !HuaweiSmartAudioBridge.hvsFallbackIndependent
+                                && isTargetContext(chain.getThisObject(), null)) {
                             log("stage=smart_audio_spatial event=block_indhvs_mbb arg=true");
                             return null;
                         }
@@ -206,6 +208,12 @@ final class HvsSmartAudioUiHooks {
                         Object widget = chain.getThisObject();
                         if (!isTargetContext(widget, null)) return chain.proceed();
                         spatialWidgetRef = new WeakReference<>(widget);
+                        if (HuaweiSmartAudioBridge.hvsFallbackIndependent) {
+                            // 无可用 HVS 资产：退回原厂独立空间音频（普通空间音频）回调逻辑（极昼D）。
+                            log("stage=smart_audio_spatial event=xl_allow_independent arg="
+                                    + chain.getArg(0));
+                            return chain.proceed();
+                        }
                         log("stage=smart_audio_spatial event=xl intercept arg=" + chain.getArg(0));
                         if (x5 != null) {
                             try {
@@ -255,6 +263,11 @@ final class HvsSmartAudioUiHooks {
                     .intercept(chain -> {
                         if (!isTargetMac(chain.getArg(0) instanceof String
                                 ? (String) chain.getArg(0) : null)) return chain.proceed();
+                        if (HuaweiSmartAudioBridge.hvsFallbackIndependent) {
+                            // 无可用 HVS 资产：放行原厂独立空间音频能力探测（极昼D）。
+                            log("stage=smart_audio_spatial event=allow_indhvs_capability");
+                            return chain.proceed();
+                        }
                         log("stage=smart_audio_spatial event=block_indhvs");
                         return null;
                     });
