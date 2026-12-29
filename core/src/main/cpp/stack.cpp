@@ -7,11 +7,14 @@
 #include <android/api-level.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "elf_symbols.h"
@@ -64,8 +67,30 @@ unsigned int write_req_logs;
 unsigned long write_req_calls;   // total AVDT_WriteReqOpt invocations
 unsigned long write_req_ok;      // invocations returning 0
 unsigned long write_req_bad;     // invocations returning non-zero
+// 任意 codec 通用的 A2DP 发包存活计数（极昼D）：用于原地切 codec 后判断写路径是否冻结。
+unsigned long stream_write_ok_total;
+uint64_t stream_write_ok_last_ms;
+// MIUI reconfig gate is_aidl_enabled() 调用点拦截（移植自 PR magickual-5，极昼D）。
+void* is_aidl_enabled_backup;
+uintptr_t image_base_addr;
+uint32_t aidl_bypass_hits;
+uint32_t aidl_other_calls;
+uint32_t aidl_hook_calls;
+int aidl_bypass_state;   // 0=未尝试 1=符号安装 2=BL解码安装 -1=被禁用 -2=不可用 -3=hook失败
+constexpr size_t kMaxAidlGateLrs = 8;
+uintptr_t aidl_gate_lrs[kMaxAidlGateLrs];
+uint32_t aidl_gate_lr_count;
+// 独立空间音频切 AAC 期间临时让 L2HC 退出 codec 选择（true=允许，默认；极昼D）。
+bool l2hc_select_allowed_flag = true;
 bool l2hc_encoder_active;
 DolbyHalStage stage;
+
+uint64_t monotonic_ms() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL
+            + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
 
 bool logs_left(unsigned int* counter) {
     return __atomic_fetch_add(counter, 1U, __ATOMIC_RELAXED) < 32U;
@@ -592,6 +617,12 @@ unsigned int route_write_req(uint8_t handle, void* packet, uint32_t timestamp,
                              uint8_t num, uint8_t opt) {
     auto original = reinterpret_cast<WriteReqOpt>(write_req_backup);
     unsigned int result = original(handle, packet, timestamp, num, opt);
+    // 任意 codec 的成功发包都记录一次最近成功时间，供 Java 侧原地切换后验活（极昼D）。
+    if (result == 0) {
+        __atomic_fetch_add(&stream_write_ok_total, 1UL, __ATOMIC_RELAXED);
+        const uint64_t now = monotonic_ms();
+        if (now != 0) __atomic_store_n(&stream_write_ok_last_ms, now, __ATOMIC_RELAXED);
+    }
     // 观察/日志只针对 L2HC 软件会话；SSC/ALED/AAC/LDAC 不增加计数和周期日志。
     if (!__atomic_load_n(&l2hc_encoder_active, __ATOMIC_RELAXED)) return result;
     if (result == 0) __atomic_fetch_add(&write_req_ok, 1UL, __ATOMIC_RELAXED);
@@ -623,6 +654,212 @@ void install_write_req(uintptr_t base) {
         return;
     }
     info("write_req_installed", 1, 0);
+}
+
+// 本 ROM（HyperOS 4）的 BtifAvStateMachine::StateOpened::ProcessEvent 在 reconfig 完成后用
+//   IsActivePeer() && bluetooth::audio::a2dp::is_aidl_enabled() && !global[0xf3492c]
+// 决定是否走 MIUI 私有旁路「Reconfig done - Ignore calling startSession(), just update codec
+// to audio HAL」：它只调用 setup_codec 而不重建 HAL 会话，导致 A2DP 写路径冻结（耳机无声、
+// 播放器照走，播放中原地切 codec / 切采样率必现）。AOSP 同位置走的是
+//   btif_a2dp_source_start_session() → setup_codec → start_session → 通知框架
+// 的完整恢复链。只在 MIUI 私有分支的那一个调用点让 is_aidl_enabled() 返回 false，把 ROM 推回
+// AOSP 分支；其它调用点原样透传。调用点偏移用指令形状动态扫描，扫描失败才回退静态候选；
+// 可用 persist.codecinjector.aidl_bypass=0 关闭对照（移植自 PR magickual-5，极昼D）。
+constexpr uintptr_t kMiuiReconfigCallLrCandidates[] = {0x6ada30, 0x6adc4c};
+using IsAidlEnabled = bool (*)();
+bool aidl_bypass_enabled() {
+    static const bool enabled = [] {
+        char value[PROP_VALUE_MAX] = {0};
+        const int n = __system_property_get("persist.codecinjector.aidl_bypass", value);
+        return n <= 0 || value[0] != '0';
+    }();
+    return enabled;
+}
+bool insn_tbz_w0_bit0(uint32_t insn) {
+    const uint32_t top = insn >> 24;
+    return (top == 0x36u || top == 0x37u)
+            && (insn & 0x1Fu) == 0u
+            && ((insn >> 19) & 0x1Fu) == 0u;
+}
+bool insn_tbz_any(uint32_t insn) {
+    const uint32_t top = insn >> 24;
+    return top == 0x36u || top == 0x37u || top == 0xB6u || top == 0xB7u;
+}
+bool insn_adrp(uint32_t insn) { return (insn & 0x9F000000u) == 0x90000000u; }
+bool insn_ldrb_uimm(uint32_t insn) { return (insn & 0xFFC00000u) == 0x39400000u; }
+bool insn_movz_w_line(uint32_t insn) {
+    return (insn & 0xFF800000u) == 0x52800000u && ((insn >> 5) & 0xFFFFu) == 0xBAEu;
+}
+bool matches_reconfig_gate(const uint32_t* code, bool* strong) {
+    bool cond_w0 = false;
+    bool adrp_ldrb_tbz = false;
+    bool line_mov = false;
+    for (int i = 0; i < 10; ++i) {
+        const uint32_t insn = code[i];
+        if (insn_tbz_w0_bit0(insn)) cond_w0 = true;
+        if (i + 2 < 10 && insn_adrp(insn) && insn_ldrb_uimm(code[i + 1])
+                && insn_tbz_any(code[i + 2])) {
+            adrp_ldrb_tbz = true;
+        }
+        if (insn_movz_w_line(insn)) line_mov = true;
+    }
+    if (!cond_w0 || !adrp_ldrb_tbz) return false;
+    *strong = line_mov;
+    return true;
+}
+bool route_is_aidl_enabled() {
+    __atomic_fetch_add(&aidl_hook_calls, 1U, __ATOMIC_RELAXED);
+    const bool original = is_aidl_enabled_backup
+            ? reinterpret_cast<IsAidlEnabled>(is_aidl_enabled_backup)() : true;
+    if (!image_base_addr) return original;
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    bool match = false;
+    const uint32_t gates = __atomic_load_n(&aidl_gate_lr_count, __ATOMIC_RELAXED);
+    if (gates > 0) {
+        for (uint32_t i = 0; i < gates && i < kMaxAidlGateLrs; ++i) {
+            if (aidl_gate_lrs[i] == caller) {
+                match = true;
+                break;
+            }
+        }
+    } else {
+        for (uintptr_t offset : kMiuiReconfigCallLrCandidates) {
+            if (caller == image_base_addr + offset) {
+                match = true;
+                break;
+            }
+        }
+    }
+    if (!match) {
+        const uint32_t n = __atomic_fetch_add(&aidl_other_calls, 1U, __ATOMIC_RELAXED) + 1;
+        if (n <= 4U) {
+            info("aidl_other", static_cast<int>(n),
+                 static_cast<int>(caller - image_base_addr));
+        }
+        return original;
+    }
+    if (!original || !aidl_bypass_enabled()) return original;
+    const uint32_t hits = __atomic_fetch_add(&aidl_bypass_hits, 1U, __ATOMIC_RELAXED) + 1;
+    if (hits <= 8U || hits % 32U == 0U) {
+        info("aidl_bypass", static_cast<int>(hits),
+             static_cast<int>(caller - image_base_addr));
+    }
+    return false;
+}
+void* decode_bl_candidate(uintptr_t base, uintptr_t lr_offset) {
+    if (lr_offset < 4) return nullptr;
+    const uintptr_t call_site = base + lr_offset - 4;
+    const uint32_t insn = *reinterpret_cast<const uint32_t*>(call_site);
+    if ((insn & 0xFC000000u) != 0x94000000u) return nullptr;
+    int32_t imm = static_cast<int32_t>(insn & 0x03FFFFFFu);
+    if (imm & 0x02000000) imm |= static_cast<int32_t>(~0x03FFFFFFu);
+    const intptr_t delta = static_cast<intptr_t>(imm) * 4;
+    const uintptr_t dest = call_site + static_cast<uintptr_t>(delta);
+    if (dest <= base || dest >= base + 0x08000000u) return nullptr;
+    return reinterpret_cast<void*>(dest);
+}
+void* resolve_aidl_target_by_call(uintptr_t base) {
+    for (uintptr_t offset : kMiuiReconfigCallLrCandidates) {
+        void* target = decode_bl_candidate(base, offset);
+        if (target) return target;
+    }
+    return nullptr;
+}
+struct AidlGateScan {
+    uintptr_t target;
+    uintptr_t strong[kMaxAidlGateLrs];
+    size_t strong_count;
+    uintptr_t weak[kMaxAidlGateLrs];
+    size_t weak_count;
+};
+int scan_aidl_calls(dl_phdr_info* info, size_t, void* context) {
+    if (!info->dlpi_name || info->dlpi_addr != image_base_addr) return 0;
+    auto* scan = static_cast<AidlGateScan*>(context);
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0) continue;
+        const uintptr_t begin = info->dlpi_addr + ph.p_vaddr;
+        const uintptr_t end = begin + ph.p_memsz;
+        for (uintptr_t addr = begin; addr + 4 <= end; addr += 4) {
+            const uint32_t insn = *reinterpret_cast<const uint32_t*>(addr);
+            if ((insn & 0xFC000000u) != 0x94000000u) continue;
+            int32_t imm = static_cast<int32_t>(insn & 0x03FFFFFFu);
+            if (imm & 0x02000000) imm |= static_cast<int32_t>(~0x03FFFFFFu);
+            const uintptr_t dest = addr
+                    + static_cast<uintptr_t>(static_cast<intptr_t>(imm) * 4);
+            if (dest != scan->target) continue;
+            const uintptr_t lr = addr + 4;
+            if (lr + 10 * 4 > end) break;
+            bool strong = false;
+            if (!matches_reconfig_gate(reinterpret_cast<const uint32_t*>(lr), &strong)) {
+                continue;
+            }
+            if (strong) {
+                if (scan->strong_count < kMaxAidlGateLrs) {
+                    scan->strong[scan->strong_count++] = lr;
+                }
+            } else if (scan->weak_count < kMaxAidlGateLrs) {
+                scan->weak[scan->weak_count++] = lr;
+            }
+        }
+    }
+    return 0;
+}
+void install_aidl_bypass(uintptr_t base) {
+    image_base_addr = base;
+    if (!aidl_bypass_enabled()) {
+        aidl_bypass_state = -1;
+        info("aidl_bypass_disabled", 0, 0);
+        return;
+    }
+    void* target = nullptr;
+    SymbolQuery query[] = {
+        {"_ZN9bluetooth5audio4a2dp15is_aidl_enabledEv", &target},
+    };
+    int via = 0;
+    if (resolve_symbols(g_image, base, query, 1) == 1 && target) {
+        via = 1;  // 符号表 / MiniDebugInfo
+    } else {
+        target = resolve_aidl_target_by_call(base);
+        if (target) via = 2;  // 调用点 BL 解码
+    }
+    if (!target) {
+        aidl_bypass_state = -2;
+        info("aidl_bypass_unavailable", 0, 0);
+        return;
+    }
+    AidlGateScan scan{};
+    scan.target = reinterpret_cast<uintptr_t>(target);
+    dl_iterate_phdr(scan_aidl_calls, &scan);
+    info("aidl_gate_scan", static_cast<int>(scan.strong_count),
+         static_cast<int>(scan.weak_count));
+    const uintptr_t* chosen = nullptr;
+    size_t gate_count = 0;
+    if (scan.strong_count > 0) {
+        chosen = scan.strong;
+        gate_count = scan.strong_count;
+    } else if (scan.weak_count > 0) {
+        chosen = scan.weak;
+        gate_count = scan.weak_count;
+    }
+    if (gate_count > kMaxAidlGateLrs) gate_count = kMaxAidlGateLrs;
+    for (size_t i = 0; i < gate_count; ++i) {
+        aidl_gate_lrs[i] = chosen[i];
+        info("aidl_gate", static_cast<int>(i), static_cast<int>(chosen[i] - base));
+    }
+    if (gate_count == 0) info("aidl_gate_fallback", 2, 0);
+    __atomic_store_n(&aidl_gate_lr_count, static_cast<uint32_t>(gate_count),
+                     __ATOMIC_RELAXED);
+    if (hook(target, reinterpret_cast<void*>(&route_is_aidl_enabled),
+             &is_aidl_enabled_backup) != 0 || !is_aidl_enabled_backup) {
+        if (is_aidl_enabled_backup) unhook(target);
+        aidl_bypass_state = -3;
+        info("aidl_bypass_hook_failed", via, 0);
+        return;
+    }
+    aidl_bypass_state = via;
+    info("aidl_bypass_installed", via,
+         static_cast<int>((reinterpret_cast<uintptr_t>(target) - base) & 0xFFFF));
 }
 
 // Keeps the codecs whose encoder could be loaded.
@@ -730,6 +967,7 @@ void install() {
     install_generic_encoder(image.base);
     install_start_req(image.base);
     install_write_req(image.base);
+    install_aidl_bypass(image.base);
 }
 void library_loaded(const char* name, void*) {
     if (!name) return;
@@ -749,6 +987,35 @@ int add_hook(void* target, void* replacement, void** backup) {
 
 int remove_hook(void* target) {
     return unhook ? unhook(target) : -1;
+}
+
+unsigned long write_ok_count() {
+    return __atomic_load_n(&stream_write_ok_total, __ATOMIC_RELAXED);
+}
+
+int ms_since_last_write() {
+    const uint64_t at = __atomic_load_n(&stream_write_ok_last_ms, __ATOMIC_RELAXED);
+    if (at == 0) return 0x7fffffff;
+    const uint64_t now = monotonic_ms();
+    if (now == 0 || now <= at) return 0;
+    const uint64_t age = now - at;
+    return age > 0x7fffffffULL ? 0x7fffffff : static_cast<int>(age);
+}
+
+int aidl_bypass_status() {
+    return __atomic_load_n(&aidl_bypass_state, __ATOMIC_RELAXED);
+}
+
+unsigned long aidl_bypass_calls() {
+    return __atomic_load_n(&aidl_hook_calls, __ATOMIC_RELAXED);
+}
+
+bool l2hc_select_allowed() {
+    return __atomic_load_n(&l2hc_select_allowed_flag, __ATOMIC_RELAXED);
+}
+
+void set_l2hc_select_allowed(bool allowed) {
+    __atomic_store_n(&l2hc_select_allowed_flag, allowed, __ATOMIC_RELAXED);
 }
 
 DolbyHalStage& spatial() { return stage; }

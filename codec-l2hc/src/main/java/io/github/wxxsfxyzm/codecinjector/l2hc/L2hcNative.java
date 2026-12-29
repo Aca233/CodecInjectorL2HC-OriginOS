@@ -83,4 +83,19 @@ final class L2hcNative {
     static native void nativeHvsMarkFollowAck();
     /** HID 通道是否出现新的 order==-1 异常（消费后清零，极昼D）。 */
     static native boolean nativeTakeHidImuAbnormal();
+
+    /** 任意 codec 的 A2DP 成功发包累计次数（原地切码后验活，极昼D）。 */
+    static native long nativeWriteReqCount();
+
+    /** 距最近一次成功 A2DP 发包的毫秒数；从未成功过返回 0x7fffffff（极昼D）。 */
+    static native int nativeMsSinceLastWrite();
+
+    /** MIUI reconfig gate hook 状态：1=符号安装 2=BL 解码安装 -1=禁用 -2=不可用 -3=失败（极昼D）。 */
+    static native int nativeAidlBypassState();
+
+    /** is_aidl_enabled hook 被调用次数（极昼D）。 */
+    static native long nativeAidlHookCalls();
+
+    /** 是否允许 L2HC 参与 codec 选择（false=切 AAC 期间跳过 L2HC；极昼D）。 */
+    static native void nativeSetL2hcSelectable(boolean allowed);
 }

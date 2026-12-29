@@ -3,6 +3,7 @@ package io.github.wxxsfxyzm.codecinjector.l2hc;
 
 import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -47,6 +48,12 @@ final class HvsDebugReceiver {
     private static final String HVS_A7_TLV = ACTION_PREFIX + "HVS_A7_TLV";
     private static final String HVS_DEBUG_WEAR = ACTION_PREFIX + "HVS_DEBUG_WEAR";
     private static final String HVS_DEBUG_IMU_ABNORMAL = ACTION_PREFIX + "HVS_DEBUG_IMU_ABNORMAL";
+    private static final String INDHVS_QUERY_ABILITY = ACTION_PREFIX + "INDHVS_QUERY_ABILITY";
+    private static final String INDHVS_QUERY_STATUS = ACTION_PREFIX + "INDHVS_QUERY_STATUS";
+    private static final String INDHVS_SET_MODE = ACTION_PREFIX + "INDHVS_SET_MODE";
+    private static final String INDHVS_SET_ROOM = ACTION_PREFIX + "INDHVS_SET_ROOM";
+    private static final String HVS_A7_STATE = ACTION_PREFIX + "HVS_A7_STATE";
+    private static final String HVS_FORCE_CODEC = ACTION_PREFIX + "HVS_FORCE_CODEC";
 
     private HvsDebugReceiver() {
     }
@@ -70,6 +77,12 @@ final class HvsDebugReceiver {
         filter.addAction(HVS_A7_TLV);
         filter.addAction(HVS_DEBUG_WEAR);
         filter.addAction(HVS_DEBUG_IMU_ABNORMAL);
+        filter.addAction(INDHVS_QUERY_ABILITY);
+        filter.addAction(INDHVS_QUERY_STATUS);
+        filter.addAction(INDHVS_SET_MODE);
+        filter.addAction(INDHVS_SET_ROOM);
+        filter.addAction(HVS_A7_STATE);
+        filter.addAction(HVS_FORCE_CODEC);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 if (intent == null || !PortRuntime.BLUETOOTH.equals(intent.getPackage())) return;
@@ -108,6 +121,61 @@ final class HvsDebugReceiver {
                             intent.getIntExtra("right", 1));
                 } else if (HVS_DEBUG_IMU_ABNORMAL.equals(action)) {
                     mbb.debugInjectImuAbnormal();
+                } else if (INDHVS_QUERY_ABILITY.equals(action)) {
+                    mbb.probe(L2hcMbbProtocol.independentAbilityQuery(),
+                            "indhvs_ability", mac, uuid);
+                } else if (INDHVS_QUERY_STATUS.equals(action)) {
+                    mbb.probe(L2hcMbbProtocol.independentStatusQuery(),
+                            "indhvs_status", mac, uuid);
+                } else if (INDHVS_SET_MODE.equals(action)) {
+                    int mode = intent.getIntExtra("mode", 2);
+                    if (mode < 0 || mode > 2) {
+                        L2hcFeature.log("stage=mbb_control event=invalid_indhvs_mode mode=" + mode);
+                    } else {
+                        // 走 AAC/L2HC 自动联动路径：先切 AAC 再下发 B4；关闭先发 0 再切回 L2HC（极昼D）。
+                        HvsController.requestIndependentSpatialMode(host, mode, "debug_broadcast");
+                    }
+                } else if (INDHVS_SET_ROOM.equals(action)) {
+                    int room = intent.getIntExtra("room", 0);
+                    if (room < 0 || room > 3) {
+                        L2hcFeature.log("stage=mbb_control event=invalid_indhvs_room room=" + room);
+                    } else {
+                        mbb.probe(L2hcMbbProtocol.independentSetRoom(room),
+                                "indhvs_set_room_" + room, mac, uuid);
+                    }
+                } else if (HVS_FORCE_CODEC.equals(action)) {
+                    int codec = intent.getIntExtra("codec", 1);
+                    try {
+                        BluetoothDevice dev = HvsTargets.activeDevice(host);
+                        if (dev == null) {
+                            L2hcFeature.log("stage=hvs_debug event=force_codec err=no_device");
+                        } else {
+                            android.bluetooth.BluetoothCodecStatus st = host.codecStatus(dev);
+                            android.bluetooth.BluetoothCodecConfig picked = null;
+                            if (st != null) {
+                                for (android.bluetooth.BluetoothCodecConfig c
+                                        : st.getCodecsSelectableCapabilities()) {
+                                    if (c.getCodecType() == codec) { picked = c; break; }
+                                }
+                            }
+                            if (picked == null) {
+                                L2hcFeature.log("stage=hvs_debug event=force_codec err=not_selectable codec=" + codec);
+                            } else {
+                                host.setCodecConfigPreference(dev,
+                                        BluetoothHost.codecConfigWithPriority(picked,
+                                                picked.getSampleRate(), 1300000));
+                                L2hcFeature.log("stage=hvs_debug event=force_codec codec=" + codec
+                                        + " addr=" + dev.getAddress());
+                            }
+                        }
+                    } catch (Throwable err) {
+                        L2hcFeature.log("stage=hvs_debug event=force_codec_error err=" + err);
+                    }
+                } else if (HVS_A7_STATE.equals(action)) {
+                    int state = intent.getIntExtra("state", 0);
+                    int[] ver = HvsMbbClient.resolvedOsVersion();
+                    mbb.probe(L2hcMbbProtocol.spatialStatusSync(state, true, ver[0], ver[1]),
+                            "a7_state_" + state, mac, uuid);
                 } else if (HVS_A7_TLV.equals(action)) {
                     mbb.setA7IncludeOsTlv(intent.getIntExtra("on", 0) != 0);
                 } else if (HVS_MBB_STATUS.equals(action)) {

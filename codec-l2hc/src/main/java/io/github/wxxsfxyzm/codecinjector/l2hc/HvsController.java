@@ -2,6 +2,7 @@
 package io.github.wxxsfxyzm.codecinjector.l2hc;
 
 import android.app.BroadcastOptions;
+import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
@@ -41,6 +42,10 @@ final class HvsController {
     // 联动回退标记（极昼D）：外置 HVS 资产不可用且内置开关关闭（或内置资产未就绪）时为 true，
     // 广播给 SmartAudio 侧放行“普通空间音频（耳机侧独立空间音频）”卡片形态。
     static volatile boolean hvsFallbackIndependent;
+    // 独立空间音频联动状态（极昼D）：0=关，1=跟随，2=固定；pending 为已请求但等 AAC 链路就绪后
+    // 再下发 2B B4 的模式。FreeClip 2 固件只在 AAC 下实际渲染独立空间音频。
+    private static volatile int independentSpatialMode;
+    private static volatile int pendingIndependentMode;
 
     private HvsController() {
     }
@@ -212,6 +217,11 @@ final class HvsController {
                 if (addr != null && isTargetAddr(addr)) {
                     hvsTargetConnected = false;
                     if (hvsEnabled) HvsRateGuard.onTargetDisconnected();
+                    if (independentSpatialMode != 0 || pendingIndependentMode != 0) {
+                        // 目标断开后必须清掉独立空间音频状态并恢复 L2HC 可选，
+                        // 否则全局选择开关会继续禁用 L2HC，影响后续连接的设备（极昼D）。
+                        clearIndependentSpatialState("target_disconnected");
+                    }
                     L2hcFeature.log("stage=smart_audio event=target_connected connected=false addr=" + addr);
                     sendSmartAudioState(host.context);
                 }
@@ -316,6 +326,122 @@ final class HvsController {
         return hvsEnabled;
     }
 
+    static boolean isIndependentSpatialActive() {
+        return independentSpatialMode != 0;
+    }
+
+    /** 清理独立空间音频联动状态并恢复 L2HC 参与选择（极昼D）。 */
+    private static void clearIndependentSpatialState(String reason) {
+        boolean wasActive = independentSpatialMode != 0 || pendingIndependentMode != 0;
+        independentSpatialMode = 0;
+        pendingIndependentMode = 0;
+        HvsLinkGuard.setL2hcSelectable(true);
+        if (wasActive) {
+            L2hcFeature.log("stage=indhvs_link event=state_cleared reason=" + reason);
+        }
+    }
+
+    /** 回退独立空间音频开启前，确保当前华为耳机已登记为目标（极昼D）。 */
+    private static void ensureIndependentTarget(BluetoothHost host) {
+        if (host == null) return;
+        try {
+            BluetoothDevice active = HvsTargets.activeDevice(host);
+            if (active == null) return;
+            String addr = HvsTargets.normalizeAddr(active.getAddress());
+            if (addr == null) return;
+            if (hvsTargetAddr != null && !isTargetAddr(addr)) return;
+            if (hvsTargetAddr == null && !HvsTargets.isHuaweiHvsCandidate(active)) return;
+            if (hvsTargetAddr == null) rememberTarget(active, "indhvs");
+            if (!addr.equalsIgnoreCase(hvsTargetAddr)) return;
+            boolean wasConnected = hvsTargetConnected;
+            hvsTargetConnected = true;
+            if (!wasConnected) {
+                L2hcMbbSpatial.get().onDeviceConnected(addr);
+                L2hcFeature.log("stage=smart_audio event=target_connected connected=true addr="
+                        + addr + " reason=indhvs");
+            }
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=indhvs_link event=ensure_target_error err=" + error);
+        }
+    }
+
+    /** 独立空间音频开关联动 AAC/L2HC（极昼D）：开启先切 AAC 再发 2B B4，关闭先发 0 再切回 L2HC。 */
+    static void requestIndependentSpatialMode(BluetoothHost host, int mode, String reason) {
+        if (mode < 0 || mode > 2) return;
+        if (host == null) return;
+        if (mode == 0) {
+            final boolean wasActive = independentSpatialMode != 0 || pendingIndependentMode != 0;
+            final boolean aacNow = activeCodecIsAac(host);
+            independentSpatialMode = 0;
+            pendingIndependentMode = 0;
+            L2hcFeature.log("stage=indhvs_link event=disable reason=" + reason
+                    + " active=" + (wasActive ? 1 : 0) + " current_aac=" + (aacNow ? 1 : 0));
+            if (!wasActive) {
+                // 初始状态同步/重复关闭：只解除 L2HC 选择限制，不主动把当前 AAC 切回 L2HC（极昼D）。
+                HvsLinkGuard.setL2hcSelectable(true);
+                return;
+            }
+            L2hcMbbSpatial.get().requestIndependentMode(0, "indhvs_off:" + reason);
+            HvsLinkGuard.requestCodecToL2hc(host, "indhvs_off:" + reason);
+            return;
+        }
+        ensureIndependentTarget(host);
+        independentSpatialMode = mode;
+        // 先置 pending：切 AAC 的 codec 回调可能早于 requestCodecToAac 返回，避免漏发 B4（极昼D）。
+        pendingIndependentMode = mode;
+        boolean requested = HvsLinkGuard.requestCodecToAac(host, "indhvs_on:" + reason);
+        if (activeCodecIsAac(host)) {
+            boolean stillPending = pendingIndependentMode == mode;
+            if (stillPending) {
+                pendingIndependentMode = 0;
+                L2hcMbbSpatial.get().requestIndependentMode(
+                        mode, "indhvs_on_already_aac:" + reason);
+            }
+            L2hcFeature.log("stage=indhvs_link event=enable_already_aac mode=" + mode
+                    + " reason=" + reason + " sent=" + (stillPending ? 1 : 0));
+            return;
+        }
+        L2hcFeature.log("stage=indhvs_link event=enable_request mode=" + mode
+                + " reason=" + reason + " aac_switch_requested=" + (requested ? 1 : 0));
+    }
+
+    private static boolean activeCodecIsAac(BluetoothHost host) {
+        try {
+            BluetoothDevice device = HvsTargets.activeDevice(host);
+            if (device == null) return false;
+            BluetoothCodecStatus live = host.codecStatus(device);
+            BluetoothCodecConfig current = live != null ? live.getCodecConfig() : null;
+            return current != null
+                    && current.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC
+                    && !L2hcFeature.CODEC.matches(current);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** codec 回调：等目标耳机 AAC 真正生效后再补发独立空间音频模式（极昼D）。 */
+    static void onCodecStatusChanged(BluetoothHost host, BluetoothDevice device,
+                                     BluetoothCodecStatus status) {
+        final int pending = pendingIndependentMode;
+        if (pending <= 0 || status == null) return;
+        // 多设备连接时只认已登记目标，避免别的耳机切 AAC 时把 B4 发到错误设备（极昼D）。
+        if (device == null || !isTargetDevice(device)) {
+            L2hcFeature.log("stage=indhvs_link event=aac_ready_skip_non_target addr="
+                    + (device != null ? device.getAddress() : "?") + " target=" + hvsTargetAddr);
+            return;
+        }
+        BluetoothCodecConfig current = status.getCodecConfig();
+        if (current == null) return;
+        boolean aac = current.getCodecType() == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC
+                && !L2hcFeature.CODEC.matches(current);
+        if (!aac) return;
+        if (pendingIndependentMode != pending) return;
+        pendingIndependentMode = 0;
+        L2hcMbbSpatial.get().requestIndependentMode(pending, "indhvs_after_aac");
+        L2hcFeature.log("stage=indhvs_link event=aac_ready_send_mode mode=" + pending
+                + " addr=" + device.getAddress());
+    }
+
     static int mode() {
         return hvsMode;
     }
@@ -350,6 +476,9 @@ final class HvsController {
         if (old == null) {
             L2hcFeature.log("stage=hvs_target event=clear_noop reason=" + reason);
             return false;
+        }
+        if (independentSpatialMode != 0 || pendingIndependentMode != 0) {
+            clearIndependentSpatialState("clear_target:" + reason);
         }
         hvsTargetAddr = null;
         hvsTargetConnected = false;
@@ -552,13 +681,18 @@ final class HvsController {
             return;
         }
         boolean enable = requestedMode != 0;
-        if (enable && hvsFallbackIndependent) {
-            // 外置资产为空且内置资产关闭/不可用：HVS 不启用，交由 SmartAudio 普通空间音频卡片（极昼D）。
-            L2hcFeature.log("stage=smart_audio_spatial event=fallback_independent_block_hvs");
-            hvsEnabled = false;
-            L2hcNative.nativeSetHvsEnabled(false);
-            L2hcMbbSpatial.get().updateHvsState(false, hvsMode);
-            persistHvsEnabledMode();
+        if (hvsFallbackIndependent) {
+            // 外置资产为空且内置资产关闭/不可用：HVS 不启用，交由 SmartAudio 普通空间音频卡片；
+            // 开启先切 AAC 再发独立空间音频 B4，关闭先发 B4=0 再切回 L2HC（极昼D）。
+            L2hcFeature.log("stage=smart_audio_spatial event=fallback_independent_block_hvs mode="
+                    + requestedMode);
+            if (enable) {
+                hvsEnabled = false;
+                L2hcNative.nativeSetHvsEnabled(false);
+                L2hcMbbSpatial.get().updateHvsState(false, hvsMode);
+                persistHvsEnabledMode();
+            }
+            requestIndependentSpatialMode(host, requestedMode, "smart_spatial");
             sendSmartAudioState(ctx);
             return;
         }
@@ -578,6 +712,10 @@ final class HvsController {
         }
         boolean wasEnabled = hvsEnabled;
         int oldMode = hvsMode;
+        if (enable) {
+            // 高清空间音频（手机渲染）启用时退出独立空间音频联动状态，避免互斥残留（极昼D）。
+            clearIndependentSpatialState("hvs_enable");
+        }
         if (enable) hvsMode = requestedMode;
         if (hvsMode < 0 || hvsMode > 2) hvsMode = 2;
         hvsEnabled = enable;
@@ -724,7 +862,8 @@ final class HvsController {
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_ENABLED,
                             hvsReady)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_MODE,
-                            hvsReady ? hvsMode : 0)
+                            hvsReady ? hvsMode
+                                    : (hvsFallbackIndependent ? independentSpatialMode : 0))
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_MODE, hvsMode)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_SPATIAL_ROOM, hvsUserRoom)
                     .putExtra(HuaweiSmartAudioBridge.EXTRA_HVS_TARGET_ADDR, hvsTargetAddr)

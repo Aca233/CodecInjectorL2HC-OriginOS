@@ -224,3 +224,33 @@ Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSendHiechoAudioScen
             reinterpret_cast<const uint8_t*>(raw), static_cast<uint8_t>(scene));
     return ok ? JNI_TRUE : JNI_FALSE;
 }
+
+// A2DP 发包存活探测与 MIUI reconfig gate hook 状态（极昼D）：
+// 供 Java 侧原地切 codec 后验证写路径是否真正恢复；失败则回退断开重连。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jlong JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeWriteReqCount(JNIEnv*, jclass) {
+    return static_cast<jlong>(port::write_ok_count());
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeMsSinceLastWrite(JNIEnv*, jclass) {
+    return static_cast<jint>(port::ms_since_last_write());
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeAidlBypassState(JNIEnv*, jclass) {
+    return static_cast<jint>(port::aidl_bypass_status());
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jlong JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeAidlHookCalls(JNIEnv*, jclass) {
+    return static_cast<jlong>(port::aidl_bypass_calls());
+}
+
+// true=允许 L2HC 参与 codec 选择（默认），false=独立空间音频切 AAC 期间跳过 L2HC（极昼D）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetL2hcSelectable(
+        JNIEnv*, jclass, jboolean allowed) {
+    port::set_l2hc_select_allowed(allowed == JNI_TRUE);
+    port::info("l2hc_selectable", allowed == JNI_TRUE, 0);
+}
