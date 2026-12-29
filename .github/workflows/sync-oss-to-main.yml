@@ -75,8 +75,14 @@ jobs:
             git commit -m "chore: keep builtin HVS assets on main (极昼D)"
           fi
 
-          git push origin HEAD:main
           echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push main
+        if: ${{ steps.merge.outputs.changed == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
 
   build-main:
     needs: sync
