@@ -45,10 +45,17 @@ struct CodecPlugin {
     // 可选：按当前蓝牙栈 profile 动态决定 codec 槽位索引（如 MTK Android 17 用 5，
     // HyperOS 用 16）。nullptr = 使用静态 index 字段。
     int32_t (*resolve_index)() = nullptr;
+    // 可选：按当前蓝牙栈 profile 动态决定默认优先级（MTK Android 17 用 50001，低于
+    // CODEC_PRIORITY_HIGHEST=1000000，保证开发者选项可无缝 L2HC <-> AAC 双向切换）。
+    int32_t (*resolve_priority)() = nullptr;
 };
 
 inline int32_t plugin_index(const CodecPlugin& codec) {
     return codec.resolve_index ? codec.resolve_index() : codec.index;
+}
+
+inline int32_t plugin_priority(const CodecPlugin& codec) {
+    return codec.resolve_priority ? codec.resolve_priority() : codec.priority;
 }
 
 constexpr size_t kMaxCodecs = 8;

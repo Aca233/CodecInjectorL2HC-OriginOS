@@ -100,6 +100,13 @@ bool make_config_adapter(const void* codec, const uint8_t* peer, uint8_t* result
     return make_config_for_rate(peer, result, want_hz);
 }
 
+int32_t active_priority() {
+    // MTK Android 17 (vivo OriginOS 7): keep default priority above stock codecs (< 50000)
+    // and strictly below CODEC_PRIORITY_HIGHEST (1000000) so Developer Options AAC <-> L2HC
+    // switching never hits A2dpCodecs::setCodecUserConfig's priority check (1000000 < 1200000).
+    return port::stack_profile() == port::StackProfile::kMtkApi37 ? 50001 : 1200000;
+}
+
 const port::CodecPlugin kPlugin{
     "L2HC",
     kIndex,
@@ -116,7 +123,8 @@ const port::CodecPlugin kPlugin{
     make_config_adapter,
     true,           // needs_start_handle_fix: 仅 L2HC 需要 START 句柄重试修复
     true,           // override_codec_info: L2HC 使用自己的 CodecId/caps/24-bit cfg
-    &active_index,  // HyperOS=16, MediaTek Android 17 (vivo OriginOS 7)=5
+    &active_index,     // HyperOS=16, MediaTek Android 17 (vivo OriginOS 7)=5
+    &active_priority,  // HyperOS=1200000, MediaTek Android 17 (vivo OriginOS 7)=50001
 };
 }  // namespace
 

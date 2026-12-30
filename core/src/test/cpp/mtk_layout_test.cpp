@@ -21,6 +21,10 @@ int32_t dynamic_index() {
     return stack_profile() == StackProfile::kMtkApi37 ? 5 : 16;
 }
 
+int32_t dynamic_priority() {
+    return stack_profile() == StackProfile::kMtkApi37 ? 50001 : 1200000;
+}
+
 int32_t fake_bitrate(const void*) { return 320000; }
 bool fake_marker(const void*) { return false; }
 bool fake_offload(const void*) { return false; }
@@ -75,6 +79,7 @@ const CodecPlugin kDynPlugin{
     true,
     true,
     &dynamic_index,
+    &dynamic_priority,
 };
 
 bool sys_supports(int32_t) { return false; }
@@ -120,6 +125,7 @@ int main() {
     set_codecs(list, 1);
     assert(codec_position(5) == 0);
     assert(codec_position(16) == -1);
+    assert(plugin_priority(kDynPlugin) == 50001);
 
     std::memset(mtk_obj, 0x55, sizeof(mtk_obj));
     bind_registration({{sys_init, sys_supports, sys_construct, sys_base}, sys_destroy, sys_free});
@@ -159,10 +165,11 @@ int main() {
     assert(sep_buf[20] == 0x77);
     assert(dispatch.source_index(sep_buf) == 5);
 
-    // Restore default HyperOS profile and verify index switches back to 16.
+    // Restore default HyperOS profile and verify index/priority switch back to 16/1200000.
     set_stack_profile(StackProfile::kDefault);
     assert(codec_layout().object_size == 0x218);
     assert(codec_position(16) == 0);
     assert(codec_position(5) == -1);
+    assert(plugin_priority(kDynPlugin) == 1200000);
     return 0;
 }

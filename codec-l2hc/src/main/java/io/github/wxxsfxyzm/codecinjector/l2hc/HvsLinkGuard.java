@@ -13,6 +13,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import io.github.wxxsfxyzm.codecinjector.core.BluetoothHost;
 
@@ -42,6 +43,9 @@ final class HvsLinkGuard {
     private static final Map<String, Runnable> inPlaceVerify = new ConcurrentHashMap<>();
     private static final Map<String, Integer> inPlaceSeen = new ConcurrentHashMap<>();
     private static final Map<String, Integer> inPlacePreWriteAge = new ConcurrentHashMap<>();
+    /** Devices where the user manually selected a non-L2HC codec (e.g. AAC) in Developer Options. */
+    private static final Set<String> manualNonL2hcAddresses = ConcurrentHashMap.newKeySet();
+    private static final int SOURCE_CODEC_TYPE_INVALID = 1000000;
     private static volatile int loggedAidlBypassState = -99;
     private static volatile Field hidInputDevicesField;
 
@@ -78,6 +82,70 @@ final class HvsLinkGuard {
     private HvsLinkGuard() {
     }
 
+    static boolean isManualNonL2hc(String addr) {
+        String norm = HvsTargets.normalizeAddr(addr);
+        return norm != null && manualNonL2hcAddresses.contains(norm);
+    }
+
+    static void clearManualNonL2hc(String addr) {
+        String norm = HvsTargets.normalizeAddr(addr);
+        if (norm != null) manualNonL2hcAddresses.remove(norm);
+    }
+
+    /**
+     * Records an external (Developer Options) codec preference.
+     * @return true if L2HC selection should be allowed, false if L2HC should yield to the chosen codec.
+     */
+    static boolean recordExternalCodecPreference(String addr, int codecType,
+                                                 boolean hasExtendedCodecType, boolean isL2hc) {
+        String norm = HvsTargets.normalizeAddr(addr);
+        if (isL2hc || (codecType == SOURCE_CODEC_TYPE_INVALID && !hasExtendedCodecType)) {
+            if (norm != null) manualNonL2hcAddresses.remove(norm);
+            return true;
+        }
+        if (norm != null) manualNonL2hcAddresses.add(norm);
+        return false;
+    }
+
+    private static void installExternalCodecPreferenceGuard(final BluetoothHost host) {
+        try {
+            Class<?> a2dpClass = Class.forName("com.android.bluetooth.a2dp.A2dpService",
+                    false, host.classLoader);
+            Method setPref = a2dpClass.getDeclaredMethod("setCodecConfigPreference",
+                    BluetoothDevice.class, BluetoothCodecConfig.class);
+            host.xposed.hook(setPref).setExceptionMode(
+                            io.github.libxposed.api.XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
+                        if (device == null) device = HvsTargets.activeDevice(host);
+                        BluetoothCodecConfig cfg = (BluetoothCodecConfig) chain.getArg(1);
+                        if (device != null && cfg != null) {
+                            String addr = device.getAddress();
+                            // Ignore internal switches initiated by HvsLinkGuard itself.
+                            if (!inPlaceConfig.containsKey(addr) && !pendingConfig.containsKey(addr)) {
+                                boolean isL2hc = L2hcFeature.CODEC.matches(cfg);
+                                boolean hasExt = false;
+                                try {
+                                    hasExt = cfg.getExtendedCodecType() != null;
+                                } catch (Throwable ignored) {
+                                }
+                                boolean allowL2hc = recordExternalCodecPreference(
+                                        addr, cfg.getCodecType(), hasExt, isL2hc);
+                                setL2hcSelectable(allowL2hc);
+                                L2hcFeature.log("stage=l2hc_auto_select external_pref addr=" + addr
+                                        + " codec=" + cfg.getCodecType()
+                                        + " is_l2hc=" + (isL2hc ? 1 : 0)
+                                        + " allow_l2hc=" + (allowL2hc ? 1 : 0));
+                            }
+                        }
+                        return chain.proceed();
+                    });
+            L2hcFeature.log("stage=l2hc_auto_select external_pref_guard=1");
+        } catch (Throwable error) {
+            L2hcFeature.log("stage=l2hc_auto_select external_pref_guard_error=" + error);
+        }
+    }
+
     /**
      * 蓝牙重启后 HyperOS 的 PhonePolicy / HID Host 会抢先用手机侧发起 HID 连接，
      * FreeClip 2 在这种时序下接受 interrupt 通道后 5ms 又自己用 L2CAP Disconnect
@@ -89,6 +157,7 @@ final class HvsLinkGuard {
      * 耳机主动发起 HID 的路径；入站连接走 native 回调，不经过此方法，不受影响。
      */
     static void install(final BluetoothHost host) {
+        installExternalCodecPreferenceGuard(host);
         try {
             Class<?> cls = Class.forName("com.android.bluetooth.hid.HidHostService",
                     false, host.classLoader);
@@ -477,6 +546,7 @@ final class HvsLinkGuard {
         try {
             BluetoothDevice device = HvsTargets.activeDevice(host);
             if (device == null) return false;
+            if (isManualNonL2hc(device.getAddress())) return false;
             if (!HvsController.isTargetDevice(device)
                     && !HvsTargets.isHuaweiHvsCandidate(device)) return false;
             BluetoothCodecStatus live = host.codecStatus(device);
@@ -517,6 +587,7 @@ final class HvsLinkGuard {
         try {
             BluetoothDevice device = HvsTargets.activeDevice(host);
             if (device == null) return false;
+            if (isManualNonL2hc(device.getAddress())) return false;
             if (!HvsController.isTargetDevice(device)
                     && !HvsTargets.isHuaweiHvsCandidate(device)) return false;
             BluetoothCodecStatus live = host.codecStatus(device);
@@ -592,6 +663,7 @@ final class HvsLinkGuard {
     /** @return true 表示该设备是 HVS 目标且本轮已按 HVS 策略处理（不写 respect_peer）。 */
     static boolean tryRepairToL2hc(BluetoothHost host, BluetoothDevice device,
                                    BluetoothCodecStatus live, int savedRateHz, String reason) {
+        if (device != null && isManualNonL2hc(device.getAddress())) return false;
         if (!HvsController.isEnabled() || !HvsController.isTargetDevice(device)) return false;
         setL2hcSelectable(true);
         if (HvsController.targetAddr() == null) {
@@ -633,6 +705,7 @@ final class HvsLinkGuard {
             setL2hcSelectable(true);
             BluetoothDevice device = HvsTargets.activeDevice(host);
             if (device == null) return false;
+            if (isManualNonL2hc(device.getAddress())) return false;
             // 已登记目标时严格只处理目标本身；只有尚未登记目标时才允许 FreeClip 候选
             // 兜底，避免目标离线时误切另一副华为耳机的 codec（极昼D）。
             if (!HvsController.isTargetDevice(device)) {
@@ -676,7 +749,11 @@ final class HvsLinkGuard {
         cancelInPlace(host, addr);
         final BluetoothCodecConfig cfg = pendingConfig.remove(addr);
         final String kind = pendingKind.remove(addr);
-        if (cfg == null) return;
+        if (cfg == null) {
+            clearManualNonL2hc(addr);
+            setL2hcSelectable(true);
+            return;
+        }
         L2hcFeature.log("stage=l2hc_auto_select pref_switch_disconnected addr=" + addr
                 + " kind=" + kind);
         final boolean l2hcTarget = L2hcFeature.CODEC.matches(cfg);

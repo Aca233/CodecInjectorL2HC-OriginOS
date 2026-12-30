@@ -46,6 +46,9 @@ public class OriginOsCompatTest {
     @Test public void codecSlotConstantsMatchExpectedValues() {
         assertEquals(16, OriginOsCompat.L2HC_INDEX_DEFAULT);
         assertEquals(5, OriginOsCompat.L2HC_INDEX_VIVO_MTK);
+        assertEquals(1200000, OriginOsCompat.L2HC_PRIORITY_DEFAULT);
+        assertEquals(50001, OriginOsCompat.L2HC_PRIORITY_VIVO_MTK);
+        assertTrue(OriginOsCompat.L2HC_PRIORITY_VIVO_MTK < 1000000);
         assertEquals(0x0100e0ffL, OriginOsCompat.CODEC_ID_OPUS);
     }
 }

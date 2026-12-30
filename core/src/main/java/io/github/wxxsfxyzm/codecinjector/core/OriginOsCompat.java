@@ -12,6 +12,14 @@ import java.util.Locale;
 public final class OriginOsCompat {
     /** HyperOS / AOSP default L2HC codec slot (UNKNOWN source slot). */
     public static final int L2HC_INDEX_DEFAULT = 16;
+    /** HyperOS default L2HC priority (above MIUI vendor codecs). */
+    public static final int L2HC_PRIORITY_DEFAULT = 1200000;
+    /**
+     * MediaTek Android 17 L2HC priority: above stock AAC/LDAC/LHDCv5 (< 50000), yet strictly
+     * below CODEC_PRIORITY_HIGHEST (1_000_000) so Developer Options picking AAC (1_000_000) can
+     * always switch from L2HC -> AAC and back AAC -> L2HC without priority deadlock.
+     */
+    public static final int L2HC_PRIORITY_VIVO_MTK = 50001;
     /**
      * MediaTek Android 17 L2HC codec slot (SOURCE_CODEC_TYPE_LC3).
      * MTK's A2dpCodecs::init() places indices > 8 into ordered_sink_codecs_, so L2HC must occupy
@@ -46,6 +54,11 @@ public final class OriginOsCompat {
     /** Active L2HC native codec index for the running device. */
     public static int l2hcCodecIndex() {
         return VIVO_MTK_STACK ? L2HC_INDEX_VIVO_MTK : L2HC_INDEX_DEFAULT;
+    }
+
+    /** Active L2HC default codec priority for the running device. */
+    public static int l2hcCodecPriority() {
+        return VIVO_MTK_STACK ? L2HC_PRIORITY_VIVO_MTK : L2HC_PRIORITY_DEFAULT;
     }
 
     static boolean detectVivoOriginOs(String manufacturer, String brand, String vivoOsName) {

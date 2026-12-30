@@ -122,4 +122,24 @@ public class OriginOsPortTest {
         assertNotNull(field);
         assertEquals("mInputDevices", field.getName());
     }
+
+    @Test public void externalDeveloperOptionsAacSwitchSuppressesAndL2hcRestores() {
+        final String addr = "AA:BB:CC:DD:EE:FF";
+        HvsLinkGuard.clearManualNonL2hc(addr);
+        assertFalse(HvsLinkGuard.isManualNonL2hc(addr));
+
+        // Selecting AAC (type 1) in Developer Options yields L2HC and blocks bounce-back.
+        assertFalse(HvsLinkGuard.recordExternalCodecPreference(addr, 1, true, false));
+        assertTrue(HvsLinkGuard.isManualNonL2hc(addr));
+
+        // Selecting L2HC (slot 5) in Developer Options immediately restores L2HC selection.
+        assertTrue(HvsLinkGuard.recordExternalCodecPreference(addr, 5, true, true));
+        assertFalse(HvsLinkGuard.isManualNonL2hc(addr));
+
+        // Repeat switch to AAC and clear via System Default (1000000 without extended type).
+        assertFalse(HvsLinkGuard.recordExternalCodecPreference(addr, 1, true, false));
+        assertTrue(HvsLinkGuard.isManualNonL2hc(addr));
+        assertTrue(HvsLinkGuard.recordExternalCodecPreference(addr, 1000000, false, false));
+        assertFalse(HvsLinkGuard.isManualNonL2hc(addr));
+    }
 }

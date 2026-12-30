@@ -35,7 +35,8 @@ public final class L2hcFeature implements CodecFeature {
     // 因 MTK A2dpCodecs::init 将 >8 的槽位归入 ordered_sink_codecs_）。
     // priority 必须与 native 侧注册槽位时用的值一致（l2hc_codec.cpp 的 1200000）。
     static final CodecInfo CODEC = new CodecInfo(
-            OriginOsCompat.l2hcCodecIndex(), 0x0000004c37027dffL, "L2HC", 1200000);
+            OriginOsCompat.l2hcCodecIndex(), 0x0000004c37027dffL, "L2HC",
+            OriginOsCompat.l2hcCodecPriority());
     // 2026-12-14 单变量开关：尊重耳机抢跑 SET_CONFIG 的结果，不再把非 L2HC 强切成 L2HC。
     // true（默认）= 强切关：耳机抢跑 AAC=用户关了 L2HC 开关=要 AAC；抢跑 L2HC=要 L2HC，均为预期。
     // false = 恢复旧强切基线（autoSelect conn+500 主动 setCodecConfigPreference），一键回退。

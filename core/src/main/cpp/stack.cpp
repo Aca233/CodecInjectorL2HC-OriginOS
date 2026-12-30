@@ -113,9 +113,10 @@ void construct_base(void* object, const CodecPlugin& codec) {
     name.bytes[0] = static_cast<uint8_t>(length * 2);
     memcpy(name.bytes + 1, codec.name, length);
     const int32_t idx = plugin_index(codec);
+    const int32_t prio = plugin_priority(codec);
     memset(object, 0, codec_layout().object_size);
-    base_construct(object, idx, codec.codec_id, &name, codec.priority);
-    info("codec_constructed", idx, 0);
+    base_construct(object, idx, codec.codec_id, &name, prio);
+    info("codec_constructed", idx, prio);
 }
 void destroy_base(void* object) { base_destroy(object); }
 void free_object(void* object, size_t size) { sized_delete(object, size); }
