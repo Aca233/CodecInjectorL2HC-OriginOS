@@ -1,7 +1,38 @@
 <a id="zh"></a>
 [中文](#zh) | [English](#en)
 
-# CodecInjector（中文）
+# CodecInjector OriginOS（by Aca233）
+
+> 本仓库是基于 [LostMyMind/CodecInjectorL2HC](https://github.com/LostMyMind/CodecInjectorL2HC) 与 [wxxsfxyzm/CodecInjector](https://github.com/wxxsfxyzm/CodecInjector) 的 **OriginOS 7（vivo / MediaTek Android 17）适配分支**（独立包名 `io.github.aca233.codecinjector.originos`，版本 `1.0.7-L2HC-originos-aca233`），已于 **vivo X300（OriginOS 7 / Android 17 SDK 37 / Dimensity 9500 MT6993）+ HUAWEI FreeClip 2** 实机编译与验证。
+
+### OriginOS 7 适配亮点
+
+- **L2HC 2.0 软件编码注入（48 kHz / 96 kHz，24-bit）**：完整适配 MediaTek Android 17 `libbluetooth_jni.so`（MTK `A2dpCodecConfig` +8 字节结构偏移、复用槽位 5 / 软件路由 `Opus` ID `0x100e0ff`、`memfd_create` + `android_dlopen_ext` 绕过 SELinux `execute_no_trans`）。
+- **L2HC 2.0 ↔ 原版 AAC 开发者选项自由反复切换**：将 L2HC 优先级设置为 `50001`（低于 `CODEC_PRIORITY_HIGHEST`），并配合 `HvsLinkGuard` 外部编解码器偏好记录，开发者选项切换 AAC / L2HC 零回弹、免重启。
+- **内置 HVS 1.5 高清空间音频支持**：兼容 `extractNativeLibs=false` 下的 APK 内置 sibling `.so` 路径与 `/data/misc/bluetooth/hvs_builtin` 资产；同时兼容 `/data/misc/bluetooth/` 外置资产组。
+- **华为智慧音频 2.0.8.343 适配**：修复混淆后合成 lambda 方法（如 `y1`）匹配，兼容高清空间音频卡片、声场预设、音质偏好与 SPP 代理；对 vivo `HidHostService` 三 Map 结构精确按名定位 `mInputDevices`，并加入 `SPPBatteryHelper` 崩溃防护。
+- **独立安装共存**：仅激活 L2HC 功能，跳过小米专属 HyperOS/Dolby hook，避免跨 ROM 误触发。
+
+### OriginOS 7 推荐 LSPosed 作用域（仅需勾选以下 3 项）
+
+| 包名 | 用途 |
+|---|---|
+| `com.android.bluetooth` | L2HC 2.0 软编注入、HVS 1.5、L2HC ↔ AAC 切换、HID / SPP 保护 |
+| `com.android.settings` | 开发者选项编解码器列表、L2HC 播放质量设置、蓝牙详情页标签 |
+| `com.huawei.smartaudio` | 华为智慧音频（2.0.8.343）高清空间音频卡片与 SPP 代理 |
+
+> ⚠️ **不要**与 `HuaweiPods OriginOS` 同时在 LSPosed 中启用（两者均会 hook `com.android.bluetooth` 与 `com.huawei.smartaudio`）。
+
+### 开源致谢（GPL-3.0）
+
+- 上游 L2HC 2.0 / HVS 1.5 完整实现：[LostMyMind/CodecInjectorL2HC](https://github.com/LostMyMind/CodecInjectorL2HC)（作者：极昼D）
+- 原版 CodecInjector 核心架构：[wxxsfxyzm/CodecInjector](https://github.com/wxxsfxyzm/CodecInjector)
+- L2HC 洁净室编码器：[LostMyMind/l2hc-android-cleanroom](https://github.com/LostMyMind/l2hc-android-cleanroom)
+- OriginOS 7 / vivo MTK Android 17 适配与打包：[Aca233](https://github.com/Aca233)（遵循 GPL-3.0 协议开源）
+
+---
+
+# CodecInjector（上游原版说明 / 中文）
 
 这是一个面向运行 HyperOS 4 的小米手机的 LSPosed 模块，将厂商蓝牙编解码器以软件编码器形式注入系统蓝牙协议栈；空间音频由手机自带的 Dolby Spatializer 或华为 HVS 1.5 渲染，头部追踪由耳机提供：
 
