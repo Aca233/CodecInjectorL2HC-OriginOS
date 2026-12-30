@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="module_description">SSC for Galaxy Buds, AAC-ELD for AirPods and L2HC 2.0 for Huawei earbuds on HyperOS 4, with Dolby spatial audio and head tracking.</string>
+    <string name="app_name">CodecInjector OriginOS (Aca233)</string>
+    <string name="module_description">OriginOS 7 / vivo MTK L2HC 2.0 + HVS 1.5 HD spatial audio &amp; head tracking for Huawei earbuds · by Aca233</string>
 </resources>

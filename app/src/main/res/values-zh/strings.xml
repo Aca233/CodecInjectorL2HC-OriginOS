@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="module_description">为 HyperOS 4 带来 Galaxy Buds 的 SSC、AirPods 的 AAC-ELD 与华为耳机的 L2HC 2.0，支持杜比空间音频与头部追踪。</string>
+    <string name="app_name">CodecInjector OriginOS (Aca233)</string>
+    <string name="module_description">OriginOS 7 / vivo MTK 华为耳机 L2HC 2.0 编解码与 HVS 1.5 高清空间音频/头部追踪模块 · by Aca233</string>
 </resources>
